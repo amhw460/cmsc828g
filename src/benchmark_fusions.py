@@ -1,4 +1,4 @@
-"""Repeated batch timings of a complete compiled FX computation, not isolated kernels."""
+"""Repeated batch timings + CUPTI per-kernel Triton profiling of compiled FX graphs."""
 import statistics
 import time
 
@@ -44,6 +44,68 @@ def benchmark(call, inputs, warmup=3, repeats=5, iterations=20):
             'includes': 'all kernels and gaps in GPU timeline, including host dispatch gaps',
             'excludes': 'Dynamo capture, compilation, warmup, host-to-device input preparation',
             'isolated_kernel_timings_performed': False}
+
+
+def profile_kernels(call, inputs, iterations=10):
+    """Profile per-kernel GPU durations via torch.profiler (CUPTI), separating Triton vs extern."""
+    import torch
+    from torch.profiler import profile, ProfilerActivity
+    torch.cuda.synchronize()
+    with profile(
+        activities=[ProfilerActivity.CUDA],
+        record_shapes=False,
+        profile_memory=False,
+        with_stack=False,
+    ) as prof:
+        for _ in range(iterations):
+            output = call(*inputs)
+            del output
+        torch.cuda.synchronize()
+
+    triton_kernels = []
+    triton_us_per_call = 0.0
+    extern_us_per_call = 0.0
+    triton_launches_total = 0
+    extern_launches_total = 0
+    for evt in prof.key_averages():
+        key = str(getattr(evt, 'key', ''))
+        count = int(getattr(evt, 'count', 0) or 0)
+        # PyTorch 2.0.1 exposes self_cuda_time_total (in microseconds); newer versions use self_device_time_total.
+        cuda_us = float(
+            getattr(evt, 'self_cuda_time_total', 0.0)
+            or getattr(evt, 'self_device_time_total', 0.0)
+            or 0.0
+        )
+        if count <= 0 or cuda_us <= 0.0:
+            continue
+        per_call_us = cuda_us / iterations
+        if 'triton_' in key:
+            triton_us_per_call += per_call_us
+            triton_launches_total += count
+            triton_kernels.append({
+                'name': key,
+                'count': count,
+                'launches_per_call': count / iterations,
+                'avg_us': cuda_us / count,
+                'total_us_per_call': per_call_us,
+            })
+        else:
+            extern_us_per_call += per_call_us
+            extern_launches_total += count
+
+    triton_kernels.sort(key=lambda x: x['name'])
+    total_us = triton_us_per_call + extern_us_per_call
+    return {
+        'triton_kernel_timings': triton_kernels,
+        'triton_kernel_count_profiled': len(triton_kernels),
+        'triton_launch_count': triton_launches_total / iterations,
+        'extern_launch_count': extern_launches_total / iterations,
+        'triton_total_ms': triton_us_per_call / 1000.0,
+        'extern_total_ms': extern_us_per_call / 1000.0,
+        'triton_fraction': (triton_us_per_call / total_us) if total_us > 0 else 0.0,
+        'profile_iterations': iterations,
+        'per_kernel_triton_timings_performed': True,
+    }
 
 
 def selected_launch_configs(module, autotuner_class=None):

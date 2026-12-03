@@ -151,7 +151,7 @@ def run_worker(args):
     from torch._inductor import config, metrics
     from torch._inductor.compile_fx import compile_fx
     from fusion_workload import load_workload, capture_workload, describe, assert_close
-    from benchmark_fusions import benchmark, selected_launch_configs
+    from benchmark_fusions import benchmark, profile_kernels, selected_launch_configs
 
     request = read_json(args.worker)
     row, settings = request['row'], request['settings']
@@ -226,7 +226,8 @@ def run_worker(args):
                     atomic_json(out / 'active.json', active | {'configuration_id': record['configuration_id'],
                                                               'ir_file': artifact.name})
 
-                capture = FusionCapture(kind, trial_seed, graph_key, seen, on_partition)
+                relax = bool(settings.get('relax_heuristics', False))
+                capture = FusionCapture(kind, trial_seed, graph_key, seen, on_partition, relax_heuristics=relax)
                 trial = {'schema': SCHEMA, 'program_id': row['id'], 'split': request['split'],
                          'attempt': attempt, 'search_seed': trial_seed, 'policy': kind,
                          'status': 'compile_error', 'latency_ms': None,
@@ -242,8 +243,11 @@ def run_worker(args):
                 try:
                     fresh = torch.fx.GraphModule(gm, copy.deepcopy(gm.graph))
                     metrics.reset()
+                    patches = {'triton.cudagraphs': False}
+                    if relax and kind != 'baseline':
+                        patches.update({'aggressive_fusion': True, 'max_fusion_size': 256})
                     with capture.installed():
-                        compiled = compile_fx(fresh, inputs, config_patches={'triton.cudagraphs': False})
+                        compiled = compile_fx(fresh, inputs, config_patches=patches)
                         # AOT compilation can be lazy; ensure scheduler ran before leaving the patch.
                         output = compiled(*inputs)
                         torch.cuda.synchronize()
@@ -257,9 +261,20 @@ def run_worker(args):
                     atomic_json(out / 'active.json', read_json(out / 'active.json') | {'stage': 'benchmark'})
                     timing = benchmark(compiled, inputs, settings['warmup'], settings['repeats'], settings['iterations'])
                     trial.update(timing)
-                    trial['kernel_launch_configs'] = selected_launch_configs(capture.module)
-                    trial['status'] = 'passed'
                     trial['generated_kernel_count'] = getattr(metrics, 'generated_kernel_count', None)
+                    trial['defined_kernels'] = list(capture.defined_kernels)
+                    trial['kernel_launch_configs'] = selected_launch_configs(capture.module)
+                    try:
+                        kprof = profile_kernels(compiled, inputs, iterations=max(5, settings['iterations'] // 2))
+                        trial.update(kprof)
+                        if (trial['generated_kernel_count'] or 0) > 0 and kprof.get('triton_kernel_count_profiled', 0) == 0:
+                            trial['status'] = 'profile_empty_triton'
+                        else:
+                            trial['status'] = 'passed'
+                    except Exception as prof_exc:
+                        trial['per_kernel_triton_timings_performed'] = False
+                        trial['kernel_profile_error'] = f'{type(prof_exc).__name__}: {prof_exc}'
+                        trial['status'] = 'profile_error'
                     if capture.code is not None:
                         code_file = out / (capture.record['configuration_id'] + '.wrapper.py.gz')
                         with gzip.open(code_file, 'wt') as stream:
@@ -296,6 +311,8 @@ def run_worker(args):
                     record = capture.record
                     trial.update(configuration_id=record['configuration_id'], partition=record['partition'],
                                  scheduler_group_count=record['scheduler_group_count'],
+                                 stock_initial_candidate_count=record.get('stock_initial_candidate_count'),
+                                 relaxed_initial_candidate_count=record.get('relaxed_initial_candidate_count'),
                                  ir_file=record['configuration_id'] + '.ir.json.gz')
                     trial['trial_wall_seconds'] = time.monotonic() - t0
                     append_json(out / 'trials.jsonl', trial)
@@ -305,7 +322,8 @@ def run_worker(args):
                     state['consecutive_duplicates'] = 0
                     save_program_state(out, state, journal)
                     print(f"{row['symbol']} configs={len(seen)} status={trial['status']} latency_ms={trial['latency_ms']}", flush=True)
-                    if record['initial_candidate_count'] == 0:
+                    # Only terminate on zero candidates under the actual search policy (never kill before trying relaxed).
+                    if record['initial_candidate_count'] == 0 and ((not relax) or (kind != 'baseline')):
                         state.update(terminal=True, stop_reason='no_scheduler_fusion_choices')
                         break
                     if trial['status'] == 'out_of_memory':
@@ -395,7 +413,7 @@ def run(args):
     if args.num_shards < 1 or not 0 <= args.shard_index < args.num_shards:
         raise ValueError('Invalid shard index/count')
     settings = {k: getattr(args, k) for k in ['max_configs', 'program_seconds', 'worker_timeout',
-                  'seed', 'input_seed', 'duplicate_patience', 'warmup', 'repeats', 'iterations', 'rtol', 'atol']}
+                  'seed', 'input_seed', 'duplicate_patience', 'warmup', 'repeats', 'iterations', 'rtol', 'atol', 'relax_heuristics']}
     config = {'schema': SCHEMA, 'settings': settings, 'code_sha256': code_hash(),
               'manifest_sha256': hashlib.sha256((corpus / 'manifest.jsonl').read_bytes()).hexdigest(),
               'assignments_sha256': digest(assignments), 'num_shards': args.num_shards,
@@ -427,9 +445,10 @@ def run(args):
         code, reason = launch([sys.executable, __file__, '--worker', str(out / 'preflight-request.json')],
                               log_dir / 'preflight.log', 180)
         samples = records(out / 'preflight/trials.jsonl')
-        passed = [r for r in samples if r.get('status') == 'passed']
-        if code or reason or len({r['configuration_id'] for r in passed}) < 2:
-            raise RuntimeError('GPU preflight did not produce two correct distinct timed partitions; inspect logs/preflight.log and preflight/errors.jsonl')
+        passed = [r for r in samples if r.get('status') == 'passed' and r.get('per_kernel_triton_timings_performed')]
+        has_defined = all(len(r.get('defined_kernels') or []) >= 1 for r in passed)
+        if code or reason or len({r['configuration_id'] for r in passed}) < 2 or not has_defined:
+            raise RuntimeError('GPU preflight did not produce two correct distinct profiled partitions with define_kernel metadata; inspect logs/preflight.log and preflight/errors.jsonl')
         atomic_json(out / 'preflight.json', {'passed': True, 'configuration_ids': [r['configuration_id'] for r in passed]})
     states = {}
     queue = []
@@ -504,8 +523,11 @@ def export_csv(out):
     config = read_json(out / 'config.json')
     run_key = digest(config)
     baseline = {}
+    baseline_triton = {}
     fields = ['program_id', 'split', 'configuration_id', 'policy', 'latency_ms',
-              'gpu_event_stdev_ms', 'relative_stdev', 'noisy_timing', 'wall_median_ms', 'scheduler_group_count', 'generated_kernel_count',
+              'gpu_event_stdev_ms', 'relative_stdev', 'noisy_timing', 'wall_median_ms',
+              'triton_total_ms', 'extern_total_ms', 'triton_fraction', 'triton_kernel_count_profiled',
+              'triton_launch_count', 'triton_speedup_vs_baseline', 'scheduler_group_count', 'generated_kernel_count',
               'peak_allocated_bytes', 'compile_and_first_execution_seconds', 'speedup_vs_baseline',
               'ir_file', 'generated_code_file', 'run_key']
     with (out / 'samples.csv.tmp').open('w', newline='') as stream:
@@ -516,6 +538,8 @@ def export_csv(out):
             for r in samples:
                 if r.get('policy') == 'baseline' and r.get('status') == 'passed':
                     baseline[r['program_id']] = r['latency_ms']
+                    if r.get('triton_total_ms') and r['triton_total_ms'] > 0:
+                        baseline_triton[r['program_id']] = r['triton_total_ms']
             for r in samples:
                 if r.get('status') != 'passed':
                     continue
@@ -523,6 +547,9 @@ def export_csv(out):
                 value['run_key'] = run_key
                 base = baseline.get(r['program_id'])
                 value['speedup_vs_baseline'] = base / r['latency_ms'] if base else None
+                base_t = baseline_triton.get(r['program_id'])
+                triton_t = r.get('triton_total_ms')
+                value['triton_speedup_vs_baseline'] = (base_t / triton_t) if (base_t and triton_t and triton_t > 0) else None
                 for key in ['ir_file', 'generated_code_file']:
                     if value[key]:
                         value[key] = str((program / value[key]).relative_to(out))
@@ -553,6 +580,7 @@ def main():
     p.add_argument('--num-shards', type=int, default=1)
     p.add_argument('--shard-index', type=int, default=0)
     p.add_argument('--program-id', action='append')
+    p.add_argument('--relax-heuristics', action='store_true', help='Allow random search to explore legal merges beyond stock Inductor heuristics (baseline stays stock)')
     p.add_argument('--export', action='store_true', help='Export passed samples.csv at invocation end')
     p.add_argument('--export-only', action='store_true')
     p.add_argument('--skip-preflight', action='store_true', help='Only after separately validating this exact adapter/environment')

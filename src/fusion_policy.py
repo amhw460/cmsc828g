@@ -21,10 +21,34 @@ def partition(nodes):
     return sorted([list(members(n)) for n in nodes])
 
 
-def legal_candidates(scheduler):
-    # get_possible_fusions includes policy restrictions, not just mathematical legality.
-    pairs = [(a, b) for a, b in scheduler.get_possible_fusions()
-             if scheduler.can_fuse(a, b) and not scheduler.will_fusion_create_cycle(a, b)]
+def legal_candidates(scheduler, relaxed=False):
+    if not relaxed:
+        # get_possible_fusions includes policy restrictions, not just mathematical legality.
+        pairs = [(a, b) for a, b in scheduler.get_possible_fusions()
+                 if scheduler.can_fuse(a, b) and not scheduler.will_fusion_create_cycle(a, b)]
+        return sorted(pairs, key=lambda p: (members(p[0]), members(p[1])))
+    # Relaxed mode: union get_possible_fusions() with direct pairwise can_fuse checks
+    # so random search can discover merges that Inductor's score heuristic normally skips.
+    nodes = list(scheduler.nodes)
+    window = len(nodes) if len(nodes) <= 64 else 32
+    seen_keys = set()
+    pairs = []
+
+    def consider(a, b):
+        if a is b:
+            return
+        k = (members(a), members(b))
+        if k in seen_keys:
+            return
+        if scheduler.can_fuse(a, b) and not scheduler.will_fusion_create_cycle(a, b):
+            seen_keys.add(k)
+            pairs.append((a, b))
+
+    for a, b in scheduler.get_possible_fusions():
+        consider(a, b)
+    for i, a in enumerate(nodes):
+        for j in range(i + 1, min(len(nodes), i + 1 + window)):
+            consider(a, nodes[j])
     return sorted(pairs, key=lambda p: (members(p[0]), members(p[1])))
 
 
@@ -73,25 +97,44 @@ def node_record(node):
     return result
 
 
+def schedule_node_names(node_schedule):
+    """Extract ordered scheduler node names from a TritonScheduling.define_kernel node_schedule."""
+    names = []
+    for item in node_schedule or ():
+        if hasattr(item, 'get_names'):
+            names.extend(sorted(str(x) for x in item.get_names()))
+        elif hasattr(item, 'get_name'):
+            names.append(str(item.get_name()))
+    return names
+
+
 class FusionCapture:
-    def __init__(self, kind, seed, program_key, seen, on_partition=None):
+    def __init__(self, kind, seed, program_key, seen, on_partition=None, relax_heuristics=False):
         self.kind = kind
         self.seed = seed
         self.program_key = program_key
         self.seen = set(seen)
         self.on_partition = on_partition
+        self.relax_heuristics = bool(relax_heuristics)
         self.scheduler_calls = 0
         self.record = None
         self.duplicate = False
         self.code = None
         self.module = None
+        self.defined_kernels = []
 
     def choose(self, scheduler, original_fuse, fused_class):
         self.scheduler_calls += 1
         if self.scheduler_calls != 1:
             raise RuntimeError('Expected one forward scheduler graph; refusing ambiguous labels')
         initial = partition(scheduler.nodes)
-        initial_choices = len(legal_candidates(scheduler))
+        # Serialize every pre-fusion child node BEFORE merging so internal reads/writes and
+        # per-child loop_ir are preserved (FusedSchedulerNode.debug_str only lists member names).
+        pre_fusion_nodes = [node_record(n) for n in scheduler.nodes]
+        stock_choices = len(legal_candidates(scheduler, relaxed=False))
+        relaxed_choices = len(legal_candidates(scheduler, relaxed=True)) if self.relax_heuristics else stock_choices
+        use_relaxed = self.relax_heuristics and self.kind != 'baseline'
+        initial_choices = relaxed_choices if use_relaxed else stock_choices
         trace = []
         if self.kind == 'baseline':
             original_fuse(scheduler)
@@ -100,7 +143,7 @@ class FusionCapture:
             rng = random.Random(self.seed)
             merge_budget = 0 if self.kind == 'scheduler_unfused' else rng.randrange(max(1, len(scheduler.nodes)))
             for _ in range(merge_budget):
-                candidates = legal_candidates(scheduler)
+                candidates = legal_candidates(scheduler, relaxed=use_relaxed)
                 if not candidates:
                     break
                 pair = rng.choice(candidates)
@@ -109,9 +152,14 @@ class FusionCapture:
         groups = partition(scheduler.nodes)
         key = digest({'program_key': self.program_key, 'partition': groups})
         self.record = {'configuration_id': key, 'partition': groups,
-                       'pre_fusion_partition': initial, 'initial_candidate_count': initial_choices,
+                       'pre_fusion_partition': initial,
+                       'pre_fusion_nodes': pre_fusion_nodes,
+                       'initial_candidate_count': initial_choices,
+                       'stock_initial_candidate_count': stock_choices,
+                       'relaxed_initial_candidate_count': relaxed_choices,
                        'scheduler_group_count': len(groups), 'merge_budget': merge_budget,
-                       'merge_history': trace, 'policy': self.kind, 'search_seed': self.seed}
+                       'merge_history': trace, 'policy': self.kind, 'search_seed': self.seed,
+                       'relaxed_heuristics': self.relax_heuristics}
         if key in self.seen:
             self.duplicate = True
             raise DuplicatePartition(key)
@@ -124,10 +172,13 @@ class FusionCapture:
         import torch
         from torch._inductor import scheduler as sched
         from torch._inductor.graph import GraphLowering
+        from torch._inductor.codegen import triton as triton_codegen
         if torch.__version__.split('+')[0] != '2.0.1':
             raise RuntimeError('This adapter supports torch 2.0.1 only; use a separately validated adapter for another version')
         original_fuse = sched.Scheduler.fuse_nodes
         original_compile = GraphLowering.compile_to_module
+        triton_cls = getattr(triton_codegen, 'TritonScheduling', None)
+        original_define_kernel = getattr(triton_cls, 'define_kernel', None) if triton_cls is not None else None
         capture = self
 
         def fuse(instance):
@@ -141,10 +192,24 @@ class FusionCapture:
                 capture.code = Path(module.__file__).read_text()
             return module
 
+        def define_kernel(instance, src_code, node_schedule, *args, **kwargs):
+            kernel_name = original_define_kernel(instance, src_code, node_schedule, *args, **kwargs)
+            capture.defined_kernels.append({
+                'call_ordinal': len(capture.defined_kernels),
+                'wrapper_name': str(kernel_name),
+                'source_sha256': hashlib.sha256(str(src_code).encode('utf-8')).hexdigest(),
+                'node_names': schedule_node_names(node_schedule),
+            })
+            return kernel_name
+
         sched.Scheduler.fuse_nodes = fuse
         GraphLowering.compile_to_module = compile_module
+        if triton_cls is not None and original_define_kernel is not None:
+            triton_cls.define_kernel = define_kernel
         try:
             yield self
         finally:
             sched.Scheduler.fuse_nodes = original_fuse
             GraphLowering.compile_to_module = original_compile
+            if triton_cls is not None and original_define_kernel is not None:
+                triton_cls.define_kernel = original_define_kernel

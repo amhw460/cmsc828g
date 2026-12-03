@@ -3,5 +3,7 @@ __pycache__/
 *.pyc
 data/
 results/fusion-search/
+results/modal-kb-a100/
 results/compilation/results.jsonl
 results/paritybench-passed/passed-report.html
+*.zip
