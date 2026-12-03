@@ -1,0 +1,7 @@
+.DS_Store
+__pycache__/
+*.pyc
+data/
+results/fusion-search/
+results/compilation/results.jsonl
+results/paritybench-passed/passed-report.html

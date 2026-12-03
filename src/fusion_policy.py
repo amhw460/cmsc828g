@@ -1,0 +1,150 @@
+"""Version-specific scheduler search for PyTorch 2.0.1; no torch import at module load."""
+from contextlib import contextmanager
+import hashlib
+import json
+import random
+
+
+class DuplicatePartition(Exception):
+    pass
+
+
+def digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+
+
+def members(node):
+    return tuple(sorted(node.get_names()))
+
+
+def partition(nodes):
+    return sorted([list(members(n)) for n in nodes])
+
+
+def legal_candidates(scheduler):
+    # get_possible_fusions includes policy restrictions, not just mathematical legality.
+    pairs = [(a, b) for a, b in scheduler.get_possible_fusions()
+             if scheduler.can_fuse(a, b) and not scheduler.will_fusion_create_cycle(a, b)]
+    return sorted(pairs, key=lambda p: (members(p[0]), members(p[1])))
+
+
+def apply_merge(scheduler, pair, fused_class):
+    """Preserve the bookkeeping in upstream 2.0.1 Scheduler.fuse_nodes_once."""
+    left, right = pair
+    if not scheduler.can_fuse(left, right) or scheduler.will_fusion_create_cycle(left, right):
+        raise RuntimeError('Fusion candidate became invalid')
+    merged = fused_class.fuse(left, right)
+    remaining = set(scheduler.nodes)
+    remaining.remove(left)
+    remaining.remove(right)
+    remaining.add(merged)
+    scheduler.name_to_fused_node.update({n.get_name(): merged for n in merged.get_nodes()})
+    scheduler.nodes = sorted(remaining, key=lambda n: n.min_order)
+    scheduler.topological_sort_schedule()
+    scheduler.prune_redundant_deps()
+
+
+def dep_record(dep):
+    return {'kind': type(dep).__name__, 'buffer': str(dep.name),
+            'index': str(getattr(dep, 'index', '')),
+            'size': [str(x) for x in getattr(dep, 'size', ())]}
+
+
+def node_record(node):
+    result = {'members': list(members(node)), 'kind': type(node).__name__,
+              'device': str(node.get_device()),
+              'reads': sorted([dep_record(d) for d in node.read_writes.reads], key=str),
+              'writes': sorted([dep_record(d) for d in node.read_writes.writes], key=str)}
+    components = []
+    for child in node.get_nodes():
+        item = {'name': child.get_name(), 'kind': type(child).__name__}
+        raw = getattr(child, 'node', None)
+        item['origins'] = sorted(str(getattr(n, 'name', n)) for n in getattr(raw, 'origins', ()) or ())
+        for name in ('get_size', 'get_stride', 'get_dtype'):
+            try:
+                value = getattr(raw, name)()
+                item[name[4:]] = [str(x) for x in value] if isinstance(value, (tuple, list)) else str(value)
+            except (AttributeError, TypeError, NotImplementedError):
+                pass
+        components.append(item)
+    result['components'] = components
+    # This is the actual lowered loop IR, not a guessed graph reconstructed from source.
+    result['loop_ir'] = node.debug_str()
+    return result
+
+
+class FusionCapture:
+    def __init__(self, kind, seed, program_key, seen, on_partition=None):
+        self.kind = kind
+        self.seed = seed
+        self.program_key = program_key
+        self.seen = set(seen)
+        self.on_partition = on_partition
+        self.scheduler_calls = 0
+        self.record = None
+        self.duplicate = False
+        self.code = None
+        self.module = None
+
+    def choose(self, scheduler, original_fuse, fused_class):
+        self.scheduler_calls += 1
+        if self.scheduler_calls != 1:
+            raise RuntimeError('Expected one forward scheduler graph; refusing ambiguous labels')
+        initial = partition(scheduler.nodes)
+        initial_choices = len(legal_candidates(scheduler))
+        trace = []
+        if self.kind == 'baseline':
+            original_fuse(scheduler)
+            merge_budget = None
+        else:
+            rng = random.Random(self.seed)
+            merge_budget = 0 if self.kind == 'scheduler_unfused' else rng.randrange(max(1, len(scheduler.nodes)))
+            for _ in range(merge_budget):
+                candidates = legal_candidates(scheduler)
+                if not candidates:
+                    break
+                pair = rng.choice(candidates)
+                trace.append([list(members(pair[0])), list(members(pair[1]))])
+                apply_merge(scheduler, pair, fused_class)
+        groups = partition(scheduler.nodes)
+        key = digest({'program_key': self.program_key, 'partition': groups})
+        self.record = {'configuration_id': key, 'partition': groups,
+                       'pre_fusion_partition': initial, 'initial_candidate_count': initial_choices,
+                       'scheduler_group_count': len(groups), 'merge_budget': merge_budget,
+                       'merge_history': trace, 'policy': self.kind, 'search_seed': self.seed}
+        if key in self.seen:
+            self.duplicate = True
+            raise DuplicatePartition(key)
+        self.record['scheduler_nodes'] = [node_record(n) for n in scheduler.nodes]
+        if self.on_partition:
+            self.on_partition(self.record)
+
+    @contextmanager
+    def installed(self):
+        import torch
+        from torch._inductor import scheduler as sched
+        from torch._inductor.graph import GraphLowering
+        if torch.__version__.split('+')[0] != '2.0.1':
+            raise RuntimeError('This adapter supports torch 2.0.1 only; use a separately validated adapter for another version')
+        original_fuse = sched.Scheduler.fuse_nodes
+        original_compile = GraphLowering.compile_to_module
+        capture = self
+
+        def fuse(instance):
+            capture.choose(instance, original_fuse, sched.FusedSchedulerNode)
+
+        def compile_module(instance):
+            module = original_compile(instance)
+            capture.module = module
+            if getattr(module, '__file__', None):
+                from pathlib import Path
+                capture.code = Path(module.__file__).read_text()
+            return module
+
+        sched.Scheduler.fuse_nodes = fuse
+        GraphLowering.compile_to_module = compile_module
+        try:
+            yield self
+        finally:
+            sched.Scheduler.fuse_nodes = original_fuse
+            GraphLowering.compile_to_module = original_compile

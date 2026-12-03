@@ -1,0 +1,16 @@
+{
+  "environment": {
+    "python": "3.10.10",
+    "torch": "2.0.1",
+    "cuda_build": "12.3",
+    "numpy": "1.26.2",
+    "device": "cuda",
+    "triton": "2.0.0",
+    "gpu": "NVIDIA A100-SXM4-40GB MIG 1g.5gb",
+    "gpu_memory_bytes": 5100273664
+  },
+  "fullgraph": true,
+  "mode": "eval_forward_no_grad",
+  "checker_sha256": "c5b7b082de33c19988c0ef545c224d989c6e9118454c34242f3bbf93d4fae6b2",
+  "manifest_sha256": "9fde10139a602e4683efc295b7d978bb07eafe6667bcb3620102311763367f36"
+}

@@ -1,0 +1,26 @@
+{
+  "selected": 8568,
+  "completed": 8568,
+  "status_counts": {
+    "passed": 7474,
+    "timeout": 19,
+    "eager_error": 377,
+    "capture_error": 612,
+    "compile_or_execution_error": 64,
+    "out_of_memory": 9,
+    "constructor_error": 12,
+    "import_error": 1
+  },
+  "environment": {
+    "python": "3.10.10",
+    "torch": "2.0.1",
+    "cuda_build": "12.3",
+    "numpy": "1.26.2",
+    "device": "cuda",
+    "triton": "2.0.0",
+    "gpu": "NVIDIA A100-SXM4-40GB MIG 1g.5gb",
+    "gpu_memory_bytes": 5100273664
+  },
+  "runtime_benchmarking_performed": false,
+  "output_correctness_comparison_performed": false
+}
