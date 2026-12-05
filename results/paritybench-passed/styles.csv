@@ -1,7 +1,0 @@
-label,original,passed,flagged,retention_percent,passed_share_percent
-Conditional in forward,2664,2172,492,81.53153153153153,29.06074391222906
-Loop in forward,701,523,178,74.6077032810271,6.9975916510569975
-Gating,138,112,26,81.15942028985508,1.4985282312014985
-Masked / causal attention,112,90,22,80.35714285714286,1.2041744715012042
-Local / window attention,20,12,8,60.0,0.16055659620016055
-Linear / recurrent attention,2,0,2,0.0,0.0

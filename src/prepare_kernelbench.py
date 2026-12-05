@@ -94,7 +94,7 @@ def discover_programs(source_root: Path, levels: list[int]) -> list[dict]:
 
 
 def assign_family_splits(items: list[dict], seed: int) -> dict[str, str]:
-    """Assign families to train/validation/test (80/10/10) stratified by level."""
+    """Assign families to train/validation/test (~70/15/15) stratified by level."""
     rng = random.Random(seed)
     family_split: dict[str, str] = {}
     for level in sorted({x["level"] for x in items}):

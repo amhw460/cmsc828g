@@ -1,6 +1,5 @@
-"""Offline tests for search, partition identity, journaling, split and export integrity."""
-import contextlib
-import importlib.util
+"""Offline tests for search, partition identity, journaling, graph features, and cost-model training."""
+import csv
 import json
 from pathlib import Path
 import sys
@@ -11,6 +10,15 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 from fusion_policy import FusionCapture, DuplicatePartition, apply_merge, digest, legal_candidates, partition
 from run_fusion_search import records, atomic_json, export_csv, select_rows, seed_for, save_program_state
+from build_kernel_graphs import (
+    OP_VOCAB,
+    build_buffer_dtype_map,
+    build_kernel_graph,
+    canonical_kernel_signature,
+    extract_op_presence,
+    parse_iteration_space,
+    parse_node_features,
+)
 
 
 class Node:
@@ -38,15 +46,23 @@ class Scheduler:
         self.nodes = [Node([f'n{i}'], self) for i in range(n)]
         self.name_to_fused_node = {n.get_name(): n for n in self.nodes}
         self.pruned = 0
-    def get_possible_fusions(self):
-        return [(a,b) for i,a in enumerate(self.nodes) for b in self.nodes[i+1:]]
+    def get_possible_fusions(self, nodes=None):
+        ns = self.nodes if nodes is None else nodes
+        return [(a,b) for i,a in enumerate(ns) for b in ns[i+1:]]
     def can_fuse(self, a,b): return a is not b
     def will_fusion_create_cycle(self,a,b): return False
-    def topological_sort_schedule(self): self.nodes.sort(key=lambda n:n.min_order)
-    def prune_redundant_deps(self): self.pruned += 1
-    def baseline(self):
-        while len(self.nodes)>1:
-            apply_merge(self, legal_candidates(self)[0], Fused)
+    def topological_sort_schedule(self, nodes=None):
+        ns = self.nodes if nodes is None else nodes
+        ns = sorted(ns, key=lambda n:n.min_order)
+        self.nodes = ns
+        return ns
+    def prune_redundant_deps(self, nodes=None): self.pruned += 1
+    def baseline(self, nodes=None):
+        ns = list(self.nodes if nodes is None else nodes)
+        while len(ns)>1:
+            ns = apply_merge(self, ns, legal_candidates(self, ns)[0], Fused)
+        self.nodes = ns
+        return ns
 
 
 class Tests(unittest.TestCase):
@@ -56,12 +72,12 @@ class Tests(unittest.TestCase):
         for seed in range(60):
             sched = Scheduler()
             cap = FusionCapture('random', seed, 'program', [])
-            cap.choose(sched, Scheduler.baseline, Fused)
+            out_nodes = cap.choose(sched, sched.nodes, Scheduler.baseline, Fused)
             signatures.add(cap.record['configuration_id'])
-            sizes.add(len(sched.nodes))
-            covered = [n for group in partition(sched.nodes) for n in group]
+            sizes.add(len(out_nodes))
+            covered = [n for group in partition(out_nodes) for n in group]
             self.assertEqual(sorted(covered), ['n0','n1','n2','n3'])
-            for node in sched.nodes:
+            for node in out_nodes:
                 for name in node.names:
                     self.assertIs(sched.name_to_fused_node[name],node)
         self.assertEqual(sizes, {1,2,3,4})
@@ -72,7 +88,7 @@ class Tests(unittest.TestCase):
         for key in ['p','p','q']:
             sched=Scheduler()
             cap=FusionCapture('random',22,key,[])
-            cap.choose(sched,Scheduler.baseline,Fused)
+            cap.choose(sched,sched.nodes,Scheduler.baseline,Fused)
             caps.append(cap.record)
         self.assertEqual(caps[0],caps[1])
         self.assertNotEqual(caps[0]['configuration_id'],caps[2]['configuration_id'])
@@ -80,21 +96,23 @@ class Tests(unittest.TestCase):
         self.assertNotEqual(seed_for(42,'p',3),seed_for(42,'p',4))
 
     def test_duplicate_aborts_before_artifact_callback(self):
+        sched=Scheduler()
         cap=FusionCapture('baseline',0,'p',[])
-        cap.choose(Scheduler(),Scheduler.baseline,Fused)
+        cap.choose(sched,sched.nodes,Scheduler.baseline,Fused)
         called=[]
+        sched2=Scheduler()
         duplicate=FusionCapture('baseline',0,'p',[cap.record['configuration_id']],called.append)
         with self.assertRaises(DuplicatePartition):
-            duplicate.choose(Scheduler(),Scheduler.baseline,Fused)
+            duplicate.choose(sched2,sched2.nodes,Scheduler.baseline,Fused)
         self.assertTrue(duplicate.duplicate)
         self.assertEqual(called,[])
 
     def test_cycle_filter(self):
         sched=Scheduler()
         sched.will_fusion_create_cycle=lambda a,b: True
-        self.assertEqual(legal_candidates(sched),[])
+        self.assertEqual(legal_candidates(sched, sched.nodes),[])
         with self.assertRaises(RuntimeError):
-            apply_merge(sched,(sched.nodes[0],sched.nodes[1]),Fused)
+            apply_merge(sched,sched.nodes,(sched.nodes[0],sched.nodes[1]),Fused)
 
     def test_partial_journal_repair_and_middle_corruption(self):
         with tempfile.TemporaryDirectory() as d:
@@ -117,7 +135,6 @@ class Tests(unittest.TestCase):
                   {'program_id':'p','configuration_id':'c','policy':'random','status':'compile_error','latency_ms':None}]
             (p/'trials.jsonl').write_text(''.join(json.dumps(r)+'\n' for r in rows))
             export_csv(out)
-            import csv
             with (out/'samples.csv').open() as stream:
                 values=list(csv.DictReader(stream))
             self.assertEqual(len(values),2)
@@ -128,15 +145,14 @@ class Tests(unittest.TestCase):
             self.assertEqual(state['unique_configs'],3)
             self.assertEqual(state['valid_configs'],2)
 
-    def test_real_corpus_split_integrity(self):
+    def test_unified_corpus_split_integrity(self):
         project=Path(__file__).resolve().parents[1]
-        if not (project/'data/paritybench-passed/manifest.jsonl').exists():
-            project=Path('/Users/anish/Documents/pytorch-cost-model')
-        if not project.exists(): self.skipTest('Corpus is unavailable')
-        rows, assignments=select_rows(project/'data/paritybench-passed',project/'data/paritybench-splits')
-        self.assertEqual(len(rows),7474)
-        self.assertEqual(len(assignments),7474)
-        self.assertEqual(set(assignments.values()),{'train','validation','test'})
+        if not (project/'data/unified-corpus/manifest.jsonl').exists():
+            self.skipTest('Unified corpus is unavailable')
+        rows, assignments=select_rows(project/'data/unified-corpus',project/'data/unified-splits')
+        self.assertGreater(len(rows), 0)
+        self.assertEqual(len(assignments), len(rows))
+        self.assertEqual(set(assignments.values()), {'train','validation','test'})
 
     def test_benchmark_units_and_repetition(self):
         from unittest.mock import patch
@@ -178,13 +194,77 @@ class Tests(unittest.TestCase):
             self.assertNotEqual(code,0)
             self.assertEqual(reason,'worker_timeout')
 
+    def test_op_presence_no_substring_false_positives(self):
+        # "padding", "scatter", "softmax", "argmax", "cumsum" must NOT trigger add/cat/max/sum
+        vec = extract_op_presence("def body(self, ops):\n    x = ops.load('buf0', i)\n", ["padding_1", "scatter_2", "cumsum_0"])
+        hits = {OP_VOCAB[i] for i, v in enumerate(vec) if v > 0.5}
+        self.assertEqual(hits, set())
+
+        vec2 = extract_op_presence("def body(self, ops):\n    a = ops.add(x, y)\n    b = ops.erf(a)\n", ["mul_3"])
+        hits2 = {OP_VOCAB[i] for i, v in enumerate(vec2) if v > 0.5}
+        self.assertEqual(hits2, {"add", "erf", "mul"})
+
+    def test_reduction_write_bytes_and_broadcast_read_bytes(self):
+        # Mirrors real TorchInductor reduction node where writes contain both (1024, 532512) and (1024,)
+        node = {
+            "members": ["buf1"],
+            "kind": "SchedulerNode",
+            "components": [{"name": "buf1", "dtype": "torch.float32", "size": ["128", "8", "1", "1"], "stride": ["8", "1", "1024", "1024"], "origins": ["add_1"]}],
+            "reads": [
+                {"buffer": "arg1_1", "index": "c1", "kind": "MemoryDep", "size": ["128", "64", "66564"]},
+                {"buffer": "buf0", "index": "c0", "kind": "MemoryDep", "size": ["1024"]},
+            ],
+            "writes": [
+                {"buffer": "buf1", "index": "c0", "kind": "MemoryDep", "size": ["1024", "532512"]},
+                {"buffer": "buf1", "index": "c0", "kind": "MemoryDep", "size": ["1024"]},
+            ],
+            "loop_ir": "buf1.group.iteration = (1024, 532512)\nreduction = ops.reduction('buf1', torch.float32, torch.float32, 'sum', idx, x)",
+        }
+        buf_map = build_buffer_dtype_map([node, {"members": ["buf0"], "components": [{"dtype": "torch.float16"}], "writes": [{"buffer": "buf0"}]}])
+        feat, meta = parse_node_features(node, buf_elem_bytes=buf_map)
+        self.assertEqual(parse_iteration_space(node["loop_ir"], 1), (1024, 532512))
+        self.assertEqual(meta["is_reduction"], 1)
+        # Write bytes must be 1024 * 4 = 4096, NOT (1024*532512 + 1024) * 4!
+        self.assertEqual(meta["write_bytes"], 1024 * 4)
+        # Read bytes: arg1_1 indexed by c1 -> 64 * 4 = 256, buf0 is float16 -> 1024 * 2 = 2048
+        self.assertEqual(meta["read_bytes"], 64 * 4 + 1024 * 2)
+        self.assertEqual(len(feat), 4 + 6 + 14 + 6 + len(OP_VOCAB))
+
+        g, summary = build_kernel_graph(["buf1"], {"buf1": node}, buf_elem_bytes=buf_map)
+        sig1 = canonical_kernel_signature(g)
+        sig2 = canonical_kernel_signature(g)
+        self.assertEqual(sig1, sig2)
+        self.assertEqual(summary["write_bytes"], 4096)
+
+    def test_selective_router_eliminates_regressions(self):
+        try:
+            import numpy as np
+            from train_cost_model import evaluate_selective_router
+        except ImportError:
+            self.skipTest('numpy/torch unavailable')
+        cfgs = [
+            {"program_id": "p1", "policy": "baseline", "triton_total_ms": 10.0, "latency_ms": 20.0},
+            {"program_id": "p1", "policy": "random", "triton_total_ms": 8.0, "latency_ms": 18.0},   # real win
+            {"program_id": "p2", "policy": "baseline", "triton_total_ms": 10.0, "latency_ms": 20.0},
+            {"program_id": "p2", "policy": "random", "triton_total_ms": 12.0, "latency_ms": 22.0},  # regression
+        ]
+        # Seeds agree strongly on p1 (10 -> 7), disagree on p2 (10 -> 9.9, 10.5, 9.8)
+        seed_preds = [
+            np.array([10.0, 7.0, 10.0, 9.9]),
+            np.array([10.0, 7.1, 10.0, 10.5]),
+            np.array([10.0, 6.9, 10.0, 9.8]),
+        ]
+        res = evaluate_selective_router(cfgs, seed_preds, margin=0.05, min_agree=1.0)
+        self.assertEqual(res["routed_to_model"], 1)
+        self.assertEqual(res["routed_to_stock"], 1)
+        self.assertEqual(res["regressions_any"], 0)
+        self.assertGreater(res["triton_speedup_geo"], 1.1)
+
     def test_torch_capture_cpu_if_available(self):
         try:
             import torch
         except ImportError:
             self.skipTest('No torch in this Python interpreter')
-        # Tests capture/check semantics on the locally available torch version;
-        # this is not a CUDA/2.0.1 adapter integration test.
         from fusion_workload import capture_workload
         class Model(torch.nn.Module):
             def forward(self,x): return {'out':x.sin()+x*x}

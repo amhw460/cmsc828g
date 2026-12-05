@@ -1,85 +1,43 @@
-# ParityBench Inductor compilation checks
+# Learned GNN Cost Model for PyTorch TorchInductor + Triton Operator Fusion
 
-This bundle contains all 8,568 selected implementations with their original
-constructor and input recipes, plus a resumable checker and a full-corpus Slurm job.
+Additive per-kernel GNN cost model for **PyTorch 2.9.1 TorchInductor + Triton** operator fusion on NVIDIA **A100-40GB** GPUs (`bf16`), paired with a selective fallback router to stock `torch.compile`.
 
-The checker loads the extracted implementation, evaluates the supplied recipes,
-moves the module and tensor inputs to the selected device, runs an eager forward
-pass, and invokes `torch.compile(..., backend="inductor", fullgraph=True)` followed
-by actual execution and CUDA synchronization. Full-graph capture is required;
-eager fallback is disabled. The mode is eval/forward-only/no-grad, following the
-initial inference-oriented check. Training/backward support is not tested.
+## Repo Layout
+- `src/fusion_policy.py` — TorchInductor `Scheduler.fuse_nodes()` & `TritonScheduling.define_kernel()` hooks capturing leak-free pre-fusion child IR.
+- `src/fusion_workload.py` — Model loader (`bf16`/`fp16`/`fp32`, batch scaling) and FX capture with determinism/mutation checks.
+- `src/benchmark_fusions.py` — CUDA Graph replay whole-graph timing (with automatic fallback) + CUPTI per-kernel Triton profiling.
+- `src/run_fusion_search.py` — Resumable, sharded, subprocess-isolated fusion configuration collector.
+- `src/build_kernel_graphs.py` — Builds leak-free pre-fusion kernel graph datasets (`dataset.json.gz`) preserving saved family splits.
+- `src/train_cost_model.py` — Pure-PyTorch additive per-kernel GNN trainer/evaluator (baselines, 3-seed ensembles, selective fallback router).
+- `src/prepare_*.py` — Corpus builders (`data/unified-corpus/`, `data/unified-splits/`: 219 official models, 855 `bf16` workloads across `0.5x–4.0x`).
+- `run_lambda.sh` — Lambda Cloud A100 setup, multi-GPU sanity check, and detached `tmux` full collection runner.
+- `modal_collect.py` — Modal A100 parallel runner.
+- `tests/` — Offline unit tests and real PyTorch 2.9 `compile_fx` integration test.
 
-No supplied source or recipe is rewritten. The three definitions in
-`src/_input_helpers.py` are copied from the pinned original ParityBench helper
-file. The result records whether a recipe uses `_mock_config` or `_mock_layer`;
-some original recipes intentionally use placeholder layers. No evaluator-wide
-monkey patches are applied to PyTorch.
-
-## Install the bundle on Zaratan
-
-Upload `paritybench-compile-check.zip` to your cluster home directory with scp.
-On a login node with the previously configured Python environment loaded:
-
-```sh
-python -m zipfile -e ~/paritybench-compile-check.zip ~/scratch
-cd ~/scratch/paritybench-compile-check
-sbatch run_pilot.sbatch
+## Running on Lambda Cloud (A100-40GB)
+```bash
+git clone <repo-url> && cd pytorch-cost-model
+./run_lambda.sh setup          # Python 3.12 + PyTorch 2.9.1 (cu126 / Triton 3.x) + unit tests
+./run_lambda.sh test 12        # ~3.5-min multi-GPU sanity check
+./run_lambda.sh full 12        # Full 110 GPU-hr collection in tmux (max_configs=500, 15m/workload)
+./run_lambda.sh status         # Monitor shard progress and GPU utilization
 ```
 
-`~/scratch` is the project scratch link supplied by the cluster. If it is not
-present, locate your project's per-user scratch directory before extracting.
-This bundle is small relative to the remaining class scratch quota; compiler
-caches and logs will additionally grow as more workloads are checked.
+## Building Graphs & Training Locally
+```bash
+python3 src/build_kernel_graphs.py \
+  --results results/lambda-unified-pt29-bf16-a100 \
+  --assignments data/unified-splits/assignments.csv \
+  --out data/unified-a100-graphs
 
-The job loads the exact PyTorch 2.0.1 modules and your existing
-`~/pytorch-cost-model-env`, which adds Triton 2.0.0. It requests a 5 GB A100 slice,
-4 CPU cores, 16 GB CPU RAM, and 24 hours. It checks all 8,568 entries by default, with no dataset split. No model code is run on the login node.
+python3 src/train_cost_model.py \
+  --dataset data/unified-a100-graphs/dataset.json.gz \
+  --out results/cost-model \
+  --tag unified \
+  --save-checkpoints
+```
 
-## Results and interpretation
-
-`compile-check-JOBID.out` shows progress. `results/compilation/` contains:
-
-- `config.json`: compiler/device versions, mode, manifest and checker identity.
-- `results.jsonl`: one record per completed check, appended and flushed each time.
-- `summary.json`: counts for the selected scope, updated after every entry.
-- `logs/`: environment and per-entry stdout/stderr.
-- `cache/`: local Inductor and Triton compilation caches.
-
-Statuses distinguish import, constructor, input, eager-execution, capture,
-compile/execution, out-of-memory, timeout, worker-crash, and successful checks.
-Compiler code generation happens lazily on the first compiled call, so compiler
-and generated-code execution failures share a status; the traceback identifies
-the cause. Check duration includes setup/import/compilation and is NOT a kernel
-runtime label. Output correctness is not compared in this initial compatibility
-pass. Different shapes, modes, devices or compiler versions may behave differently.
-
-Out-of-memory on a 5 GB GPU, import failures, and timeouts are not proof that an
-implementation is intrinsically invalid. These records allow targeted retries.
-No failed entry is deleted from the source inventory. In particular, results on
-the older cluster PyTorch module are preliminary and should not permanently
-exclude programs from a later corpus using a newer pinned compiler version.
-
-## Resume the full check
-
-Run the same job again to skip completed checks and continue. A job killed by the
-walltime limit leaves completed results intact. `--retry-failed` repeats failures.
-The checker refuses to mix different compiler/device environments, changed source
-manifests, or changed checker code in one results directory.
-
-The default is `--limit 0`, meaning all entries. The historical filename
-`run_pilot.sbatch` is retained for compatibility and now runs the entire corpus.
-Each workload is processed in isolation, one at a time on the GPU; failures
-are recorded and processing continues. Resubmit the job if its 24-hour walltime
-ends before the corpus is complete.
-
-CPU checks are available with `--device cpu --output results/cpu`; they establish
-CPU-backend compatibility rather than GPU-backend compatibility.
-
-## Local verification performed
-
-The bundle was checked for Python 3.10 syntax, normal child-process execution,
-timeout termination, and recovery from interrupted result writes. All 8,568
-source files and full manifest records match the selected inventory. The full
-corpus checker has not yet been executed on the cluster. The separate one-kernel
-GPU/Inductor environment check was reported successful in the user's session.
+## Running Tests
+```bash
+python3 -m unittest discover -s tests -p "test_*.py" -v
+```

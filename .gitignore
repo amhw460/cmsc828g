@@ -1,9 +1,12 @@
 .DS_Store
 __pycache__/
 *.pyc
-data/
-results/fusion-search/
-results/modal-kb-a100/
-results/compilation/results.jsonl
-results/paritybench-passed/passed-report.html
+.venv*/
 *.zip
+
+# Ignore generated results and raw/legacy data, but track the unified corpus & splits
+# so `git clone` on Lambda Cloud / Modal works with zero manual rsync.
+results/
+data/*
+!data/unified-corpus/
+!data/unified-splits/

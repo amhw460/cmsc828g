@@ -1,9 +1,16 @@
 import torch
 
-class FusionSmoke(torch.nn.Module):
+
+class Model(torch.nn.Module):
     def forward(self, x):
         first = x.sum(dim=1)
         second = (x * x).sum(dim=1)
         return first + second
 
-PROGRAM = FusionSmoke
+
+def get_init_inputs():
+    return []
+
+
+def get_inputs():
+    return [torch.rand(64, 64)]

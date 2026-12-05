@@ -1,4 +1,4 @@
-"""Load unchanged source and original input recipes; capture real Dynamo backend inputs."""
+"""Load workload Model/get_inputs with optional bf16/fp16 casting and batch scaling; capture FX graph."""
 import hashlib
 import importlib.util
 import random
@@ -6,18 +6,31 @@ import sys
 from pathlib import Path
 
 
-def move(value, device):
+def move(value, device, float_dtype=None):
     import torch
     if isinstance(value, torch.Tensor):
+        if float_dtype is not None and value.is_floating_point():
+            return value.to(device=device, dtype=float_dtype)
         return value.to(device)
     if isinstance(value, dict):
-        return {k: move(v, device) for k, v in value.items()}
+        return {k: move(v, device, float_dtype=float_dtype) for k, v in value.items()}
     if isinstance(value, tuple):
-        values = [move(v, device) for v in value]
+        values = [move(v, device, float_dtype=float_dtype) for v in value]
         return type(value)(*values) if hasattr(value, '_fields') else tuple(values)
     if isinstance(value, list):
-        return [move(v, device) for v in value]
+        return [move(v, device, float_dtype=float_dtype) for v in value]
     return value
+
+
+def resolve_precision(precision: str | None):
+    import torch
+    if not precision or precision == 'fp32':
+        return None
+    if precision == 'bf16':
+        return torch.bfloat16
+    if precision == 'fp16':
+        return torch.float16
+    raise ValueError(f'Unsupported precision: {precision}')
 
 
 def scale_batch(value, scale):
@@ -49,7 +62,6 @@ def scale_batch(value, scale):
 def load_workload(row, corpus, seed):
     import numpy as np
     import torch
-    from _input_helpers import _mock_config, _mock_layer
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
@@ -62,34 +74,31 @@ def load_workload(row, corpus, seed):
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
-    if row.get('loader') == 'kernelbench':
-        raw_init = module.get_init_inputs() if hasattr(module, 'get_init_inputs') else []
-        if isinstance(raw_init, tuple) and len(raw_init) == 2 and isinstance(raw_init[0], (list, tuple)) and isinstance(raw_init[1], dict):
-            init_args, init_kwargs = raw_init
-        elif isinstance(raw_init, dict):
-            init_args, init_kwargs = [], raw_init
-        else:
-            init_args, init_kwargs = list(raw_init), {}
-        model = module.Model(*init_args, **init_kwargs).eval().to('cuda')
-        raw_inputs = module.get_inputs()
-        if isinstance(raw_inputs, tuple) and len(raw_inputs) == 2 and isinstance(raw_inputs[0], (list, tuple)) and isinstance(raw_inputs[1], dict):
-            args, kwargs = raw_inputs
-        elif isinstance(raw_inputs, (list, tuple)):
-            args, kwargs = list(raw_inputs), {}
-        else:
-            args, kwargs = [raw_inputs], {}
-        scale = float(row.get('batch_scale', 1.0))
-        args = scale_batch(args, scale)
-        kwargs = scale_batch(kwargs, scale)
-        return model, move(args, 'cuda'), move(kwargs, 'cuda')
-    namespace = dict(vars(module))
-    for key, value in {'torch': torch, 'np': np, '_mock_config': _mock_config,
-                       '_mock_layer': _mock_layer, 'MSELoss': torch.nn.MSELoss}.items():
-        namespace.setdefault(key, value)
-    args, kwargs = eval(row['input_spec_expressions'][0], namespace)()
-    model = module.PROGRAM(*args, **kwargs).eval().to('cuda')
-    args, kwargs = eval(row['input_spec_expressions'][1], namespace)()
-    return model, move(args, 'cuda'), move(kwargs, 'cuda')
+
+    float_dtype = resolve_precision(row.get('precision', 'fp32'))
+    raw_init = module.get_init_inputs() if hasattr(module, 'get_init_inputs') else []
+    if isinstance(raw_init, tuple) and len(raw_init) == 2 and isinstance(raw_init[0], (list, tuple)) and isinstance(raw_init[1], dict):
+        init_args, init_kwargs = raw_init
+    elif isinstance(raw_init, dict):
+        init_args, init_kwargs = [], raw_init
+    else:
+        init_args, init_kwargs = list(raw_init), {}
+
+    model = module.Model(*init_args, **init_kwargs).eval()
+    model = model.to(device='cuda', dtype=float_dtype) if float_dtype is not None else model.to('cuda')
+
+    raw_inputs = module.get_inputs()
+    if isinstance(raw_inputs, tuple) and len(raw_inputs) == 2 and isinstance(raw_inputs[0], (list, tuple)) and isinstance(raw_inputs[1], dict):
+        args, kwargs = raw_inputs
+    elif isinstance(raw_inputs, (list, tuple)):
+        args, kwargs = list(raw_inputs), {}
+    else:
+        args, kwargs = [raw_inputs], {}
+
+    scale = float(row.get('batch_scale', 1.0))
+    args = scale_batch(args, scale)
+    kwargs = scale_batch(kwargs, scale)
+    return model, move(args, 'cuda', float_dtype=float_dtype), move(kwargs, 'cuda', float_dtype=float_dtype)
 
 
 def describe(value, aliases=None, include_storage=True):
@@ -99,10 +108,16 @@ def describe(value, aliases=None, include_storage=True):
         storage = (str(value.device), value.untyped_storage().data_ptr()) if include_storage else None
         if include_storage:
             aliases.setdefault(storage, len(aliases))
-        return {'type': 'tensor', 'shape': [x if isinstance(x, int) else str(x) for x in value.shape], 'stride': [x if isinstance(x, int) else str(x) for x in value.stride()],
-                'dtype': str(value.dtype), 'device': str(value.device),
-                'storage_offset': value.storage_offset(), 'storage_alias': aliases.get(storage),
-                'requires_grad': value.requires_grad}
+        return {
+            'type': 'tensor',
+            'shape': [x if isinstance(x, int) else str(x) for x in value.shape],
+            'stride': [x if isinstance(x, int) else str(x) for x in value.stride()],
+            'dtype': str(value.dtype),
+            'device': str(value.device),
+            'storage_offset': value.storage_offset(),
+            'storage_alias': aliases.get(storage),
+            'requires_grad': value.requires_grad,
+        }
     if isinstance(value, (tuple, list)):
         return {'type': type(value).__name__, 'items': [describe(v, aliases, include_storage) for v in value]}
     if isinstance(value, dict):
@@ -134,9 +149,6 @@ def capture_workload(model, args, kwargs, rtol, atol):
     torch._dynamo.config.suppress_errors = False
     torch._dynamo.reset()
     model_state = dict(model.named_parameters()) | dict(model.named_buffers())
-    # Allow internal inplace ops (e.g. ReLU(inplace=True) on intermediate activations),
-    # while rejecting workloads that mutate caller-visible inputs or model state,
-    # or produce nondeterministic outputs across repeated calls.
     before_inputs = cpu_snapshot((args, kwargs))
     before_state = cpu_snapshot(model_state)
     args1, kwargs1 = clone_tensors((args, kwargs))
@@ -157,7 +169,6 @@ def capture_workload(model, args, kwargs, rtol, atol):
         captured['gm'] = gm
 
         def execute(*flat_inputs):
-            # Clone before executing gm so stored flat_inputs are guaranteed pristine.
             captured['inputs'] = clone_tensors(list(flat_inputs))
             return gm(*flat_inputs)
         return execute

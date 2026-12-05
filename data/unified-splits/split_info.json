@@ -1,0 +1,40 @@
+{
+  "source_manifest_sha256": "1248374e4781bee8a2ea74928db720d11f734a2ee5d4881742d22ed2a54d6d1c",
+  "base_models": 219,
+  "by_source": {
+    "timm": 67,
+    "transformers": 9,
+    "torchaudio": 3,
+    "torchvision": 1,
+    "kb_l3": 39,
+    "kb_l2": 100
+  },
+  "canonical_full_model_families": 78,
+  "canonical_l2_families": 99,
+  "overlap_derivative_models": 20,
+  "batch_scales": [
+    0.5,
+    1.0,
+    2.0,
+    4.0
+  ],
+  "precisions": [
+    "bf16"
+  ],
+  "total_workloads": 855,
+  "full_model_families_by_split": {
+    "train": 62,
+    "validation": 8,
+    "test": 8
+  },
+  "l2_families_by_split": {
+    "train": 79,
+    "validation": 10,
+    "test": 10
+  },
+  "workloads_by_split": {
+    "train": 634,
+    "validation": 93,
+    "test": 128
+  }
+}

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Budgeted, resumable fusion-configuration dataset generation for torch 2.0.1 CUDA."""
+"""Budgeted, resumable fusion-configuration dataset generation for PyTorch TorchInductor CUDA."""
 from __future__ import annotations
 import argparse
 import collections
@@ -86,7 +86,7 @@ def zipped_json(path, value):
 
 def code_hash():
     root = Path(__file__).parent
-    files = sorted(root.glob('*fusion*.py')) + [root / '_input_helpers.py', root.parent / 'tests/fusion_smoke_program.py']
+    files = sorted(root.glob('*fusion*.py')) + [root.parent / 'tests/fusion_smoke_program.py']
     return digest({p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in files})
 
 
@@ -95,8 +95,6 @@ def environment():
     import torch
     import triton
     from torch._inductor import config, scheduler
-    if torch.__version__.split('+')[0] != '2.0.1':
-        raise RuntimeError('Use the recorded torch 2.0.1 environment; this scheduler adapter is version-specific')
     if not torch.cuda.is_available():
         raise RuntimeError('CUDA is unavailable; submit this on a GPU compute allocation')
     try:
@@ -112,18 +110,18 @@ def environment():
             'gpu': props.name, 'gpu_memory_bytes': props.total_memory,
             'compute_capability': [props.major, props.minor],
             'multiprocessor_count': props.multi_processor_count,
-            'inductor_config': {k: repr(v) for k,v in sorted(config._config.items()) if not k.startswith('trace.')},
+            'inductor_config': {k: repr(v) for k, v in sorted((config.get_config_copy() if hasattr(config, 'get_config_copy') else config._config).items()) if not k.startswith('trace.')},
             'loaded_modules': os.environ.get('LOADEDMODULES', ''),
             'cuda_visible_devices': os.environ.get('CUDA_VISIBLE_DEVICES'),
             'torch_threads': int(os.environ.get('OMP_NUM_THREADS', '4')),
             'os': list(os.uname()), 'packages': packages,
             'scheduler_file_sha256': hashlib.sha256(Path(inspect.getfile(scheduler)).read_bytes()).hexdigest(),
-            'compiler_policy': {k: getattr(config, k) for k in ['aggressive_fusion', 'max_fusion_size',
+            'compiler_policy': {k: getattr(config, k, None) for k in ['aggressive_fusion', 'max_fusion_size',
                                 'epilogue_fusion', 'epilogue_fusion_first', 'max_autotune']},
             'tf32_matmul': torch.backends.cuda.matmul.allow_tf32,
             'tf32_cudnn': torch.backends.cudnn.allow_tf32,
             'cudnn_benchmark': torch.backends.cudnn.benchmark,
-            'cudagraphs': False}
+            'inductor_cudagraphs': False}
 
 
 def environment_key(env):
@@ -172,14 +170,16 @@ def run_worker(args):
     # cuDNN algorithm search would add uncontrolled tuning variation to this fusion search.
     torch.backends.cudnn.benchmark = False
     try:
+        prec = row.get('precision', 'fp32')
+        eff_rtol = max(settings['rtol'], 2e-2) if prec == 'bf16' else (max(settings['rtol'], 1e-2) if prec == 'fp16' else settings['rtol'])
+        eff_atol = max(settings['atol'], 2e-2) if prec == 'bf16' else (max(settings['atol'], 1e-2) if prec == 'fp16' else settings['atol'])
         stage = 'load'
         atomic_json(out / 'active.json', active | {'stage': stage})
         model, call_args, call_kwargs = load_workload(row, corpus, settings['input_seed'])
         stage = 'capture_and_eager_validation'
         atomic_json(out / 'active.json', active | {'stage': stage})
         with torch.no_grad():
-            gm, inputs, reference = capture_workload(model, call_args, call_kwargs,
-                                                    settings['rtol'], settings['atol'])
+            gm, inputs, reference = capture_workload(model, call_args, call_kwargs, eff_rtol, eff_atol)
         graph_key = digest({'code': gm.code, 'graph': str(gm.graph), 'inputs': describe(inputs),
                             'program_id': row['id'], 'source_sha256': row['file_sha256'],
                             'input_seed': settings['input_seed'], 'run_key': request['run_key']})
@@ -254,12 +254,12 @@ def run_worker(args):
                     trial['compile_and_first_execution_seconds'] = time.monotonic() - t0
                     if capture.scheduler_calls != 1 or capture.record is None:
                         raise RuntimeError('No scheduler graph was compiled; no fusion sample to label')
-                    assert_close(output, reference, settings['rtol'], settings['atol'])
+                    assert_close(output, reference, eff_rtol, eff_atol)
                     del output
                     trial['output_correctness_comparison_performed'] = True
                     trial['status'] = 'benchmark_error'
                     atomic_json(out / 'active.json', read_json(out / 'active.json') | {'stage': 'benchmark'})
-                    timing = benchmark(compiled, inputs, settings['warmup'], settings['repeats'], settings['iterations'])
+                    timing = benchmark(compiled, inputs, settings['warmup'], settings['repeats'], settings['iterations'], use_cudagraph=not settings.get('no_cudagraphs', False))
                     trial.update(timing)
                     trial['generated_kernel_count'] = getattr(metrics, 'generated_kernel_count', None)
                     trial['defined_kernels'] = list(capture.defined_kernels)
@@ -345,19 +345,62 @@ def stop_handler(signum, frame):
     _STOP = True
 
 
-def launch(command, log, timeout):
+def _latest_progress_mtime(watch_dir):
+    if watch_dir is None:
+        return 0.0
+    latest = 0.0
+    for name in ('active.json', 'state.json', 'trials.jsonl'):
+        p = Path(watch_dir) / name
+        try:
+            m = p.stat().st_mtime
+            if m > latest:
+                latest = m
+        except FileNotFoundError:
+            pass
+    return latest
+
+
+def _clear_compiler_caches():
+    import shutil
+    for var in ('TORCHINDUCTOR_CACHE_DIR', 'TRITON_CACHE_DIR'):
+        val = os.environ.get(var)
+        if not val:
+            continue
+        p = Path(val)
+        if p.exists() and p.is_dir():
+            for child in p.iterdir():
+                try:
+                    if child.is_dir():
+                        shutil.rmtree(child, ignore_errors=True)
+                    else:
+                        child.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+
+def launch(command, log, timeout, stall_timeout=None, watch_dir=None):
     started = time.monotonic()
+    last_progress = started
+    last_mtime = _latest_progress_mtime(watch_dir)
     with Path(log).open('a') as stream:
         proc = subprocess.Popen(command, stdout=stream, stderr=subprocess.STDOUT, start_new_session=True)
         while proc.poll() is None:
-            if _STOP or time.monotonic() - started >= timeout:
+            now = time.monotonic()
+            if stall_timeout is not None and watch_dir is not None:
+                cur_mtime = _latest_progress_mtime(watch_dir)
+                if cur_mtime > last_mtime:
+                    last_mtime = cur_mtime
+                    last_progress = now
+            stalled = (stall_timeout is not None and watch_dir is not None and (now - last_progress) >= stall_timeout)
+            if _STOP or (now - started) >= timeout or stalled:
                 os.killpg(proc.pid, signal.SIGTERM)
                 try:
                     proc.wait(timeout=3)
                 except subprocess.TimeoutExpired:
                     os.killpg(proc.pid, signal.SIGKILL)
                     proc.wait()
-                return proc.returncode, 'interrupted' if _STOP else 'worker_timeout'
+                reason = 'interrupted' if _STOP else ('worker_stall_timeout' if stalled else 'worker_timeout')
+                return proc.returncode, reason
             time.sleep(.2)
         return proc.returncode, None
 
@@ -412,8 +455,10 @@ def run(args):
         raise ValueError('Corpus and output must be separate')
     if args.num_shards < 1 or not 0 <= args.shard_index < args.num_shards:
         raise ValueError('Invalid shard index/count')
-    settings = {k: getattr(args, k) for k in ['max_configs', 'program_seconds', 'worker_timeout',
-                  'seed', 'input_seed', 'duplicate_patience', 'warmup', 'repeats', 'iterations', 'rtol', 'atol', 'relax_heuristics']}
+    effective_worker_timeout = max(args.worker_timeout, args.program_seconds + args.stall_timeout)
+    settings = {k: getattr(args, k) for k in ['max_configs', 'program_seconds', 'worker_timeout', 'stall_timeout',
+                  'seed', 'input_seed', 'duplicate_patience', 'warmup', 'repeats', 'iterations', 'rtol', 'atol', 'relax_heuristics', 'no_cudagraphs']}
+    settings['worker_timeout'] = effective_worker_timeout
     config = {'schema': SCHEMA, 'settings': settings, 'code_sha256': code_hash(),
               'manifest_sha256': hashlib.sha256((corpus / 'manifest.jsonl').read_bytes()).hexdigest(),
               'assignments_sha256': digest(assignments), 'num_shards': args.num_shards,
@@ -474,7 +519,9 @@ def run(args):
         if remaining < 5:
             break
         code, reason = launch([sys.executable, __file__, '--worker', str(request_path)],
-                              log_dir / (pid + '.log'), min(args.worker_timeout, remaining))
+                              log_dir / (pid + '.log'), min(effective_worker_timeout, remaining),
+                              stall_timeout=args.stall_timeout, watch_dir=program_out)
+        _clear_compiler_caches()
         state = read_json(program_out / 'state.json', {'next_attempt': 0})
         if code or reason:
             active = read_json(program_out / 'active.json', {})
@@ -487,7 +534,7 @@ def run(args):
                                     'label_scope': 'whole_compiled_FX_graph'}
                 append_json(program_out / 'trials.jsonl', aborted)
                 journal.append(aborted)
-            if reason == 'interrupted' or remaining <= args.worker_timeout:
+            if reason == 'interrupted' or (reason == 'worker_timeout' and remaining <= effective_worker_timeout):
                 state.update(terminal=False, stop_reason='invocation_deadline_or_interrupt')
             else:
                 state.update(terminal=True, stop_reason=reason)
@@ -513,9 +560,8 @@ def run(args):
 
 def smoke_row():
     path = Path(__file__).resolve().parents[1] / 'tests' / 'fusion_smoke_program.py'
-    return {'id': 'smoke-reductions', 'symbol': 'FusionSmoke', 'program_file': path.name,
-            'file_sha256': hashlib.sha256(path.read_bytes()).hexdigest(),
-            'input_spec_expressions': ['lambda: ([], {})', 'lambda: ([torch.rand(64, 64)], {})']}
+    return {'id': 'smoke-reductions', 'symbol': 'FusionSmoke', 'loader': 'kernelbench', 'precision': 'bf16',
+            'program_file': path.name, 'file_sha256': hashlib.sha256(path.read_bytes()).hexdigest()}
 
 
 def export_csv(out):
@@ -561,13 +607,15 @@ def export_csv(out):
 def main():
     root = Path(__file__).resolve().parents[1]
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--corpus', type=Path, default=root / 'data/paritybench-passed')
-    p.add_argument('--splits', type=Path, default=root / 'data/paritybench-splits')
+    p.add_argument('--corpus', type=Path, default=root / 'data/unified-corpus')
+    p.add_argument('--splits', type=Path, default=root / 'data/unified-splits')
     p.add_argument('--output', type=Path, default=root / 'results/fusion-search')
     p.add_argument('--max-configs', type=int, default=1000)
     p.add_argument('--program-seconds', type=float, default=20,
                    help='Soft time budget per visit, including load/capture; finish an in-progress trial')
-    p.add_argument('--worker-timeout', type=float, default=60, help='Hard seconds per program visit including Python startup')
+    p.add_argument('--worker-timeout', type=float, default=60, help='Hard seconds per program visit including Python startup (auto-raised to >= program_seconds + stall_timeout)')
+    p.add_argument('--stall-timeout', type=float, default=240,
+                   help='Kill worker if no stage/trial progress occurs for this many seconds (catches stalling Triton kernels)')
     p.add_argument('--total-hours', type=float, default=23, help='Per invocation; rerunning resumes')
     p.add_argument('--duplicate-patience', type=int, default=20)
     p.add_argument('--seed', type=int, default=42)
@@ -581,6 +629,7 @@ def main():
     p.add_argument('--shard-index', type=int, default=0)
     p.add_argument('--program-id', action='append')
     p.add_argument('--relax-heuristics', action='store_true', help='Allow random search to explore legal merges beyond stock Inductor heuristics (baseline stays stock)')
+    p.add_argument('--no-cudagraphs', action='store_true', help='Disable CUDA Graph replay during whole-graph benchmark timing')
     p.add_argument('--export', action='store_true', help='Export passed samples.csv at invocation end')
     p.add_argument('--export-only', action='store_true')
     p.add_argument('--skip-preflight', action='store_true', help='Only after separately validating this exact adapter/environment')
@@ -594,7 +643,7 @@ def main():
     elif args.export_only:
         export_csv(args.output)
     else:
-        for name in ['max_configs', 'program_seconds', 'worker_timeout', 'total_hours', 'duplicate_patience',
+        for name in ['max_configs', 'program_seconds', 'worker_timeout', 'stall_timeout', 'total_hours', 'duplicate_patience',
                      'repeats', 'iterations']:
             if not math.isfinite(getattr(args, name)) or getattr(args, name) <= 0:
                 p.error('--' + name.replace('_', '-') + ' must be positive')
