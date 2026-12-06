@@ -116,14 +116,25 @@ def prepare_split_tensors(
     kid_to_idx: dict[str, int] = {}
     cfg_idx_list: list[int] = []
     kern_idx_list: list[int] = []
+    fam_w_arr = compute_family_weights(configs).astype(np.float32)
+    k_obs_ms: list[list[float]] = []
+    k_obs_w: list[list[float]] = []
 
     for c_idx, cfg in enumerate(configs):
-        for kid in cfg["kernel_ids"]:
+        k_ms_list = cfg.get("kernel_cupti_ms")
+        cw = float(fam_w_arr[c_idx])
+        for j, kid in enumerate(cfg["kernel_ids"]):
             if kid not in kid_to_idx:
                 kid_to_idx[kid] = len(unique_kids)
                 unique_kids.append(kid)
+                k_obs_ms.append([])
+                k_obs_w.append([])
+            k_i = kid_to_idx[kid]
             cfg_idx_list.append(c_idx)
-            kern_idx_list.append(kid_to_idx[kid])
+            kern_idx_list.append(k_i)
+            if k_ms_list and j < len(k_ms_list) and k_ms_list[j] is not None and k_ms_list[j] > 0.0:
+                k_obs_ms[k_i].append(float(k_ms_list[j]))
+                k_obs_w[k_i].append(cw)
 
     x_chunks, src_chunks, dst_chunks, ea_chunks, n2k_chunks, k_phys = [], [], [], [], [], []
     node_offset = 0
@@ -148,6 +159,15 @@ def prepare_split_tensors(
             ea_chunks.append(ea)
         node_offset += n_nodes
 
+    y_kernel = np.zeros(len(unique_kids), dtype=np.float32)
+    y_kernel_mask = np.zeros(len(unique_kids), dtype=bool)
+    kern_fam_weights = np.ones(len(unique_kids), dtype=np.float32)
+    for k_idx in range(len(unique_kids)):
+        if k_obs_ms[k_idx]:
+            y_kernel[k_idx] = float(np.median(k_obs_ms[k_idx]))
+            y_kernel_mask[k_idx] = True
+            kern_fam_weights[k_idx] = float(np.mean(k_obs_w[k_idx]))
+
     if src_chunks:
         src_t = torch.from_numpy(np.concatenate(src_chunks, axis=0))
         dst_t = torch.from_numpy(np.concatenate(dst_chunks, axis=0))
@@ -158,13 +178,20 @@ def prepare_split_tensors(
         ea_t = torch.zeros((0, len(e_mean)), dtype=torch.float32)
 
     prog_to_cfg_idxs: dict[str, list[int]] = defaultdict(list)
+    base_to_scale_progs: dict[str, dict[float, list[int]]] = defaultdict(lambda: defaultdict(list))
     for idx, c in enumerate(configs):
-        prog_to_cfg_idxs[c["program_id"]].append(idx)
+        pid = c["program_id"]
+        prog_to_cfg_idxs[pid].append(idx)
+        base = pid.rsplit("__bs", 1)[0]
+        base_to_scale_progs[base][float(c["batch_scale"])].append(idx)
     multi_prog_groups = [
         torch.tensor(idxs, dtype=torch.long)
         for _, idxs in sorted(prog_to_cfg_idxs.items())
         if len(idxs) >= 2
     ]
+    cfg_to_kerns: list[list[int]] = [[] for _ in range(len(configs))]
+    for ci, ki in zip(cfg_idx_list, kern_idx_list):
+        cfg_to_kerns[ci].append(ki)
 
     return {
         "x": torch.from_numpy(np.concatenate(x_chunks, axis=0)),
@@ -174,12 +201,18 @@ def prepare_split_tensors(
         "node_to_kernel": torch.from_numpy(np.concatenate(n2k_chunks, axis=0)),
         "k_phys": torch.tensor(k_phys, dtype=torch.float32),
         "num_kernels": len(unique_kids),
+        "y_kernel": torch.from_numpy(y_kernel),
+        "y_kernel_mask": torch.from_numpy(y_kernel_mask),
+        "kern_fam_weights": torch.from_numpy(kern_fam_weights),
         "cfg_idx": torch.tensor(cfg_idx_list, dtype=torch.long),
         "kern_idx": torch.tensor(kern_idx_list, dtype=torch.long),
+        "cfg_to_kerns": cfg_to_kerns,
         "num_configs": len(configs),
         "y_triton": torch.tensor([c["triton_total_ms"] for c in configs], dtype=torch.float32),
-        "fam_weights": torch.from_numpy(compute_family_weights(configs).astype(np.float32)),
+        "y_whole": torch.tensor([c["latency_ms"] for c in configs], dtype=torch.float32),
+        "fam_weights": torch.from_numpy(fam_w_arr),
         "multi_prog_groups": multi_prog_groups,
+        "base_to_scale_progs": {b: dict(sc_map) for b, sc_map in sorted(base_to_scale_progs.items())},
     }
 
 
@@ -329,7 +362,9 @@ class AdditiveKernelNet(nn.Module):
             nn.init.normal_(self.head[-1].weight, std=0.02)
             nn.init.constant_(self.head[-1].bias, 0.0)
 
-    def forward(self, batch: dict[str, torch.Tensor]) -> torch.Tensor:
+    def forward(
+        self, batch: dict[str, torch.Tensor], return_kernel_times: bool = False
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         h = self.input_proj(batch["x"])
         if self.arch == "deepsets":
             for layer in self.layers:
@@ -350,7 +385,10 @@ class AdditiveKernelNet(nn.Module):
 
         cfg_time = torch.zeros(batch["num_configs"], dtype=k_time.dtype, device=k_time.device)
         cfg_time.index_add_(0, batch["cfg_idx"], k_time[batch["kern_idx"]])
-        return cfg_time.clamp(min=1e-6)
+        cfg_time = cfg_time.clamp(min=1e-6)
+        if return_kernel_times:
+            return cfg_time, k_time.clamp(min=1e-6)
+        return cfg_time
 
 
 # ---------------------------------------------------------------------------
@@ -401,7 +439,7 @@ def evaluate_predictions(configs: list[dict], preds: np.ndarray, rank_only: bool
     for idx, c in enumerate(configs):
         by_prog[c["program_id"]].append((idx, c))
 
-    taus, rhos, regrets, tr_speedups, whole_speedups = [], [], [], [], []
+    taus, rhos, regrets, top5_regrets, tr_speedups, whole_speedups = [], [], [], [], [], []
     fam_taus = defaultdict(list)
     fam_regrets = defaultdict(list)
     fam_tr_sp = defaultdict(list)
@@ -432,11 +470,15 @@ def evaluate_predictions(configs: list[dict], preds: np.ndarray, rank_only: bool
         rhos.append(rho)
         fam_taus[fam].append(tau)
 
-        pick_local = int(np.argmin(t_pred))
+        order_pred = np.argsort(t_pred)
+        pick_local = int(order_pred[0])
         pick_cfg = cfgs[pick_local]
         best_tr_ms = float(np.min(t_true))
         regret = (pick_cfg["triton_total_ms"] / best_tr_ms - 1.0) * 100.0
+        top5_best = float(np.min(t_true[order_pred[: min(5, len(order_pred))]]))
+        top5_regret = (top5_best / best_tr_ms - 1.0) * 100.0
         regrets.append(regret)
+        top5_regrets.append(top5_regret)
         fam_regrets[fam].append(regret)
 
         base_cfg = next((c for c in cfgs if c.get("policy") == "baseline"), None)
@@ -465,6 +507,7 @@ def evaluate_predictions(configs: list[dict], preds: np.ndarray, rank_only: bool
         "kendall_tau": float(np.mean(taus)) if taus else 0.0,
         "spearman_rho": float(np.mean(rhos)) if rhos else 0.0,
         "top1_regret_pct": float(np.mean(regrets)) if regrets else 0.0,
+        "top5_regret_pct": float(np.mean(top5_regrets)) if top5_regrets else 0.0,
         "triton_speedup_geo": geomean(tr_speedups),
         "whole_speedup_geo": geomean(whole_speedups),
         "regressions_any": regressions_any,
@@ -473,6 +516,20 @@ def evaluate_predictions(configs: list[dict], preds: np.ndarray, rank_only: bool
         "fam_macro_regret_pct": fam_macro_regret,
         "fam_macro_triton_sp": fam_macro_tr_sp,
     }
+
+
+def evaluate_by_batch_scale(
+    configs: list[dict], preds: np.ndarray, rank_only: bool = False
+) -> dict[str, dict]:
+    """Evaluate predictions separately on ALL 0.5x, ALL 1.0x, ALL 2.0x, ALL 4.0x workloads."""
+    scales = sorted({float(c["batch_scale"]) for c in configs})
+    out: dict[str, dict] = {}
+    for sc in scales:
+        idxs = [i for i, c in enumerate(configs) if float(c["batch_scale"]) == sc]
+        sub_cfgs = [configs[i] for i in idxs]
+        sub_preds = np.asarray(preds, dtype=np.float64)[idxs]
+        out[f"{sc:g}x"] = evaluate_predictions(sub_cfgs, sub_preds, rank_only=rank_only)
+    return out
 
 
 def evaluate_selective_router(
@@ -672,6 +729,9 @@ def train_additive_nn(
     in_dim: int,
     arch: str,
     listmle_weight: float = 0.0,
+    rank_target: str = "triton_total_ms",
+    kernel_mse_weight: float = 1.0,
+    batch_sampling: str = "one_per_epoch",
     roofline_init: np.ndarray | None = None,
     hidden_dim: int = 64,
     num_layers: int = 2,
@@ -682,7 +742,7 @@ def train_additive_nn(
     batch_programs: int = 0,
     seed: int = 42,
 ) -> tuple[dict[str, np.ndarray], dict, dict]:
-    """Train one seed (full-split when batch_programs==0, program-batched when >0)."""
+    """Train one seed. When batch_sampling=='one_per_epoch', randomly samples 1 of 4 batch sizes per base model each epoch."""
     set_seed(seed)
     rng = random.Random(seed)
     model = AdditiveKernelNet(
@@ -701,11 +761,39 @@ def train_additive_nn(
     best_state = None
     best_epoch = 0
 
+    # Pre-select a fixed 1-of-4 batch size per base model when batch_sampling == 'one_fixed'
+    fixed_scale_by_base: dict[str, float] | None = None
+    if batch_sampling == "one_fixed":
+        by_base_scales: dict[str, list[float]] = defaultdict(list)
+        for c in train_cfgs:
+            base = c["program_id"].rsplit("__bs", 1)[0]
+            sc = float(c["batch_scale"])
+            if sc not in by_base_scales[base]:
+                by_base_scales[base].append(sc)
+        fixed_scale_by_base = {
+            b: rng.choice(sorted(scs)) for b, scs in sorted(by_base_scales.items())
+        }
+
     for epoch in range(1, epochs + 1):
         model.train()
         if batch_programs > 0:
+            if batch_sampling == "one_per_epoch":
+                by_base_sc: dict[str, dict[float, list[dict]]] = defaultdict(lambda: defaultdict(list))
+                for c in train_cfgs:
+                    by_base_sc[c["program_id"].rsplit("__bs", 1)[0]][float(c["batch_scale"])].append(c)
+                epoch_cfgs = [
+                    c for sc_map in by_base_sc.values() for c in sc_map[rng.choice(list(sc_map.keys()))]
+                ]
+            elif batch_sampling == "one_fixed":
+                assert fixed_scale_by_base is not None
+                epoch_cfgs = [
+                    c for c in train_cfgs
+                    if float(c["batch_scale"]) == fixed_scale_by_base[c["program_id"].rsplit("__bs", 1)[0]]
+                ]
+            else:
+                epoch_cfgs = train_cfgs
             batches = make_program_batches(
-                train_cfgs, kernels, x_mean, x_std, e_mean, e_std, batch_programs, rng
+                epoch_cfgs, kernels, x_mean, x_std, e_mean, e_std, batch_programs, rng
             )
         else:
             assert train_packed is not None
@@ -716,13 +804,49 @@ def train_additive_nn(
             y_b = batch["y_triton"].clamp(min=1e-6)
             log_y_b = torch.log(y_b)
             w_b = batch["fam_weights"]
-            pred = model(batch)
-            loss_mse = (w_b * (torch.log(pred) - log_y_b) ** 2).sum() / w_b.sum().clamp(min=1e-6)
-            if listmle_weight > 0.0:
-                loss_rank = compute_listmle_loss(pred, y_b, batch["multi_prog_groups"])
-                loss = loss_mse + listmle_weight * loss_rank
+            pred, pred_k = model(batch, return_kernel_times=True)
+
+            if batch_programs == 0 and batch_sampling in ("one_per_epoch", "one_fixed"):
+                active_cfgs: list[int] = []
+                active_groups: list[torch.Tensor] = []
+                active_kerns: set[int] = set()
+                for base, sc_map in batch["base_to_scale_progs"].items():
+                    if batch_sampling == "one_fixed":
+                        assert fixed_scale_by_base is not None
+                        chosen_sc = fixed_scale_by_base[base]
+                    else:
+                        chosen_sc = rng.choice(list(sc_map.keys()))
+                    c_idxs = sc_map[chosen_sc]
+                    active_cfgs.extend(c_idxs)
+                    if len(c_idxs) >= 2:
+                        active_groups.append(torch.tensor(c_idxs, dtype=torch.long))
+                    for ci in c_idxs:
+                        active_kerns.update(batch["cfg_to_kerns"][ci])
+                c_idx_t = torch.tensor(active_cfgs, dtype=torch.long)
+                w_sub = w_b[c_idx_t]
+                loss_mse = (w_sub * (torch.log(pred[c_idx_t]) - log_y_b[c_idx_t]) ** 2).sum() / w_sub.sum().clamp(min=1e-6)
+                km = batch["y_kernel_mask"].clone()
+                k_active = torch.zeros(batch["num_kernels"], dtype=torch.bool)
+                if active_kerns:
+                    k_active[torch.tensor(sorted(active_kerns), dtype=torch.long)] = True
+                km = km & k_active
+                prog_groups = active_groups
             else:
-                loss = loss_mse
+                loss_mse = (w_b * (torch.log(pred) - log_y_b) ** 2).sum() / w_b.sum().clamp(min=1e-6)
+                km = batch["y_kernel_mask"]
+                prog_groups = batch["multi_prog_groups"]
+
+            loss = loss_mse
+            if kernel_mse_weight > 0.0 and km.any():
+                kw = batch["kern_fam_weights"][km]
+                yk = batch["y_kernel"][km].clamp(min=1e-6)
+                pk = pred_k[km]
+                loss_kmse = (kw * (torch.log(pk) - torch.log(yk)) ** 2).sum() / kw.sum().clamp(min=1e-6)
+                loss = loss + kernel_mse_weight * loss_kmse
+            if listmle_weight > 0.0:
+                y_rank = batch["y_whole"].clamp(min=1e-6) if rank_target == "latency_ms" else y_b
+                loss_rank = compute_listmle_loss(pred, y_rank, prog_groups)
+                loss = loss + listmle_weight * loss_rank
             loss.backward()
             nn.utils.clip_grad_norm_(model.parameters(), 5.0)
             opt.step()
@@ -761,7 +885,7 @@ def print_table(title: str, rows: list[tuple[str, dict]]) -> None:
     print(f"\n=== {title} ===")
     hdr = (
         f"{'Model':<26} | {'logRMSE':>7} | {'MAPE%':>6} | {'Tau':>6} | {'FamTau':>6} | "
-        f"{'Regret%':>7} | {'TriSpd':>6} | {'WhlSpd':>6} | {'Regr':>7} | {'Regr>2%':>7}"
+        f"{'Top1%':>6} | {'Top5%':>6} | {'TriSpd':>6} | {'WhlSpd':>6} | {'Regr':>7} | {'Regr>2%':>7}"
     )
     print(hdr)
     print("-" * len(hdr))
@@ -770,19 +894,40 @@ def print_table(title: str, rows: list[tuple[str, dict]]) -> None:
         mape = "   n/a" if math.isnan(m["mape_pct"]) else f"{m['mape_pct']:6.1f}"
         print(
             f"{name:<26} | {lrmse} | {mape} | {m['kendall_tau']:6.3f} | {m['fam_macro_tau']:6.3f} | "
-            f"{m['top1_regret_pct']:7.2f} | {m['triton_speedup_geo']:5.3f}x | "
+            f"{m['top1_regret_pct']:6.2f} | {m['top5_regret_pct']:6.2f} | {m['triton_speedup_geo']:5.3f}x | "
             f"{m['whole_speedup_geo']:5.3f}x | {m['regressions_any']:>3d}/{m['n_multi_prog']:<3d} | {m['regressions_gt2']:>3d}/{m['n_multi_prog']:<3d}"
         )
 
 
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--dataset", type=Path, default=PROJECT_ROOT / "data/modal-a100-graphs/dataset.json.gz")
+    p.add_argument("--dataset", type=Path, default=PROJECT_ROOT / "data/unified-pt29-bf16-graphs/dataset.json.gz")
     p.add_argument("--out", type=Path, default=PROJECT_ROOT / "results/cost-model")
-    p.add_argument("--tag", type=str, default="phase2", help="Filename prefix for summary/predictions JSON")
+    p.add_argument("--tag", type=str, default="unified_core", help="Filename prefix for summary/predictions JSON")
+    p.add_argument("--suite", choices=("core", "gine", "core_gine", "roofline_gine", "full"), default="core", help="core: 4 minimal models; gine: base GINEConv; core_gine: Roofline+DeepSets+GINEConv; roofline_gine: roofline-anchored GINEConv; full: all")
+    p.add_argument("--drop-overlaps", action="store_true", help="Exclude tagged is_overlap_variant models from train/val/test")
+    p.add_argument("--exclude-sources", type=str, nargs="+", default=[], help="Exclude source_group values (e.g. kb_l2 kb_l3)")
     p.add_argument("--epochs", type=int, default=120)
     p.add_argument("--hidden-dim", type=int, default=64)
     p.add_argument("--layers", type=int, default=2)
+    p.add_argument(
+        "--kernel-mse-weight",
+        type=float,
+        default=1.0,
+        help="Weight on direct per-kernel CUPTI log-MSE supervision (0.0 disables)",
+    )
+    p.add_argument(
+        "--batch-sampling",
+        choices=("one_fixed", "one_per_epoch", "all"),
+        default="one_fixed",
+        help="one_fixed: pick 1 of 4 batch sizes per base model once per seed (default); one_per_epoch: resample each epoch; all: use all batch sizes",
+    )
+    p.add_argument(
+        "--rank-target",
+        choices=("triton_total_ms", "latency_ms"),
+        default="triton_total_ms",
+        help="Target latency for ListMLE within-program ranking loss (default: triton_total_ms; latency_ms for whole-model ranking)",
+    )
     p.add_argument(
         "--batch-programs",
         type=int,
@@ -797,6 +942,15 @@ def main() -> None:
     ds = load_dataset(args.dataset)
     kernels = ds["kernels"]
     configs = ds["configs"]
+    if args.drop_overlaps:
+        before = len(configs)
+        configs = [c for c in configs if not c.get("is_overlap_variant", False)]
+        print(f"Filtered out overlap variants: {before} -> {len(configs)} configs", flush=True)
+    if args.exclude_sources:
+        excl = set(args.exclude_sources)
+        before = len(configs)
+        configs = [c for c in configs if c.get("source_group") not in excl]
+        print(f"Excluded sources {sorted(excl)}: {before} -> {len(configs)} configs", flush=True)
     in_dim = int(ds["node_feat_dim"])
 
     by_split = {sp: [c for c in configs if c["split"] == sp] for sp in ("train", "validation", "test")}
@@ -842,11 +996,12 @@ def main() -> None:
         summary_out[ref_name] = {"validation": vm, "test": tm}
 
     # Baselines
-    ib_val = run_inductor_bytes_baseline(eval_map["validation"])
-    ib_test = run_inductor_bytes_baseline(eval_map["test"])
-    val_rows.append(("inductor_bytes", evaluate_predictions(eval_map["validation"], ib_val, rank_only=True)))
-    test_rows.append(("inductor_bytes", evaluate_predictions(eval_map["test"], ib_test, rank_only=True)))
-    summary_out["inductor_bytes"] = {"validation": val_rows[-1][1], "test": test_rows[-1][1]}
+    if args.suite == "full":
+        ib_val = run_inductor_bytes_baseline(eval_map["validation"])
+        ib_test = run_inductor_bytes_baseline(eval_map["test"])
+        val_rows.append(("inductor_bytes", evaluate_predictions(eval_map["validation"], ib_val, rank_only=True)))
+        test_rows.append(("inductor_bytes", evaluate_predictions(eval_map["test"], ib_test, rank_only=True)))
+        summary_out["inductor_bytes"] = {"validation": val_rows[-1][1], "test": test_rows[-1][1]}
 
     rf_preds, rf_params = run_roofline_baseline(by_split["train"], eval_map)
     print(f"  [roofline_3param] learned: {rf_params[0]:.3f} ms/GB + {rf_params[1]:.4f} ms/10M + {rf_params[2]*1000:.1f} us/launch", flush=True)
@@ -855,21 +1010,46 @@ def main() -> None:
     summary_out["roofline_3param"] = {"validation": val_rows[-1][1], "test": test_rows[-1][1]}
     all_preds["roofline_3param"] = {k: v.tolist() for k, v in rf_preds.items()}
 
-    gbdt_preds = run_gbdt_baseline(by_split["train"], eval_map, seed=args.seeds[0])
-    val_rows.append(("gbdt_tabular", evaluate_predictions(eval_map["validation"], gbdt_preds["validation"])))
-    test_rows.append(("gbdt_tabular", evaluate_predictions(eval_map["test"], gbdt_preds["test"])))
-    summary_out["gbdt_tabular"] = {"validation": val_rows[-1][1], "test": test_rows[-1][1]}
-    all_preds["gbdt_tabular"] = {k: v.tolist() for k, v in gbdt_preds.items()}
+    if args.suite == "full":
+        gbdt_preds = run_gbdt_baseline(by_split["train"], eval_map, seed=args.seeds[0])
+        val_rows.append(("gbdt_tabular", evaluate_predictions(eval_map["validation"], gbdt_preds["validation"])))
+        test_rows.append(("gbdt_tabular", evaluate_predictions(eval_map["test"], gbdt_preds["test"])))
+        summary_out["gbdt_tabular"] = {"validation": val_rows[-1][1], "test": test_rows[-1][1]}
+        all_preds["gbdt_tabular"] = {k: v.tolist() for k, v in gbdt_preds.items()}
 
-    # Neural progression (3 seeds each + 3-seed ensemble + selective fallback router)
-    nn_specs = [
-        ("deepsets_logmse", "deepsets", 0.0),
-        ("graphsage_logmse", "graphsage", 0.0),
-        ("graphsage_listmle", "graphsage", 0.5),
-        ("gineconv_listmle", "gine", 0.5),
-        ("roofline_gine_listmle", "roofline_gine", 0.5),
-        ("roofline_graphsage_listmle", "roofline_graphsage", 0.5),
-    ]
+    # Neural progression (3 seeds each + 3-seed ensemble)
+    if args.suite == "core":
+        nn_specs = [
+            ("deepsets_logmse", "deepsets", 0.0),
+            ("graphsage_logmse", "graphsage", 0.0),
+            ("graphsage_listmle", "graphsage", 0.5),
+        ]
+    elif args.suite == "gine":
+        nn_specs = [
+            ("gineconv_logmse", "gine", 0.0),
+            ("gineconv_listmle", "gine", 0.5),
+        ]
+    elif args.suite == "core_gine":
+        nn_specs = [
+            ("deepsets_logmse", "deepsets", 0.0),
+            ("gineconv_logmse", "gine", 0.0),
+            ("gineconv_listmle", "gine", 0.5),
+        ]
+    elif args.suite == "roofline_gine":
+        nn_specs = [
+            ("roofline_gine_logmse", "roofline_gine", 0.0),
+            ("roofline_gine_listmle", "roofline_gine", 0.5),
+        ]
+    else:
+        nn_specs = [
+            ("deepsets_logmse", "deepsets", 0.0),
+            ("graphsage_logmse", "graphsage", 0.0),
+            ("graphsage_listmle", "graphsage", 0.5),
+            ("gineconv_logmse", "gine", 0.0),
+            ("gineconv_listmle", "gine", 0.5),
+            ("roofline_gine_listmle", "roofline_gine", 0.5),
+            ("roofline_graphsage_listmle", "roofline_graphsage", 0.5),
+        ]
     for model_name, arch, rank_w in nn_specs:
         seed_val_preds, seed_test_preds = [], []
         seed_metrics = {"validation": [], "test": []}
@@ -890,6 +1070,9 @@ def main() -> None:
                 in_dim=in_dim,
                 arch=arch,
                 listmle_weight=rank_w,
+                rank_target=args.rank_target,
+                kernel_mse_weight=args.kernel_mse_weight,
+                batch_sampling=args.batch_sampling,
                 roofline_init=rf_params if arch.startswith("roofline_") else None,
                 hidden_dim=args.hidden_dim,
                 num_layers=args.layers,
@@ -978,6 +1161,23 @@ def main() -> None:
 
     print_table(describe_split("validation", by_split["validation"]), val_rows)
     print_table(describe_split("test", by_split["test"]), test_rows)
+
+    # Per-batch-size test evaluation (ALL 0.5x, ALL 1.0x, ALL 2.0x, ALL 4.0x individually)
+    test_by_bs_summary: dict[str, dict] = {}
+    bs_models: list[tuple[str, np.ndarray, bool]] = [
+        ("oracle_best", np.array([c["triton_total_ms"] for c in eval_map["test"]]), True),
+        ("stock_torch_compile", np.array([0.0 if c.get("policy") == "baseline" else 1.0 for c in eval_map["test"]]), True),
+        ("roofline_3param", rf_preds["test"], False),
+    ]
+    for mname, _, _ in nn_specs:
+        bs_models.append((f"{mname}(ens)", np.asarray(all_preds[mname]["test_ens"]), False))
+    for mname, mpreds, ro in bs_models:
+        test_by_bs_summary[mname] = evaluate_by_batch_scale(eval_map["test"], mpreds, rank_only=ro)
+    summary_out["test_by_batch_scale"] = test_by_bs_summary
+
+    for sc_lbl in sorted(next(iter(test_by_bs_summary.values())).keys(), key=lambda s: float(s[:-1])):
+        sc_rows = [(mname, test_by_bs_summary[mname][sc_lbl]) for mname, _, _ in bs_models]
+        print_table(f"TEST SPLIT — BATCH SCALE {sc_lbl}", sc_rows)
 
     args.out.mkdir(parents=True, exist_ok=True)
     (args.out / f"{args.tag}_summary.json").write_text(json.dumps(summary_out, indent=2) + "\n", encoding="utf-8")

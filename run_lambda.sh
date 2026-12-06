@@ -66,8 +66,8 @@ cmd_setup() {
   "${PY}" -m pip install --upgrade pip -q
   "${PY}" -m pip install \
     torch==2.9.1 \
-    torchvision \
-    torchaudio \
+    torchvision==0.24.1 \
+    torchaudio==2.9.1 \
     --index-url https://download.pytorch.org/whl/cu126
   "${PY}" -m pip install numpy einops timm transformers
 
@@ -161,6 +161,9 @@ for i in range(n):
     tot_wall = max(tot_wall, wall)
     print(f"  shard-{i}: visited={vis:2d}/{s.get('selected_programs',0)} valid_samples={val:3d} wall={wall:5.1f}s ({rate:4.1f} cfg/min) stops={s.get('stop_reasons')}")
 print(f"TOTAL across {n} GPUs: visited={tot_vis} valid_samples={tot_valid} max_wall={tot_wall:.1f}s")
+if tot_valid == 0:
+    print("ERROR: 0 valid samples collected! Inspect shard logs/errors before launching full run.", file=sys.stderr)
+    sys.exit(2)
 PYEOF
 
   if [ "${FAILED}" -gt 0 ]; then

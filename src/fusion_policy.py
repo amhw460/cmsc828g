@@ -105,11 +105,19 @@ def apply_merge(scheduler, nodes, pair, fused_class=None):
 
 
 def dep_record(dep):
+    try:
+        idx = str(dep.index)
+    except (AttributeError, NotImplementedError):
+        idx = ''
+    try:
+        sz = [str(x) for x in dep.size]
+    except (AttributeError, NotImplementedError):
+        sz = []
     return {
         'kind': type(dep).__name__,
         'buffer': str(dep.name),
-        'index': str(getattr(dep, 'index', '')),
-        'size': [str(x) for x in getattr(dep, 'size', ())],
+        'index': idx,
+        'size': sz,
     }
 
 

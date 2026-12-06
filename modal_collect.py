@@ -33,8 +33,8 @@ image = (
     .apt_install("build-essential", "g++")
     .pip_install(
         "torch==2.9.1",
-        "torchvision",
-        "torchaudio",
+        "torchvision==0.24.1",
+        "torchaudio==2.9.1",
         index_url="https://download.pytorch.org/whl/cu126",
     )
     .pip_install("numpy", "einops", "timm", "transformers")

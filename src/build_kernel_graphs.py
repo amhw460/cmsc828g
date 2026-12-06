@@ -462,7 +462,10 @@ def main() -> None:
 
         for r in trials:
             dks = r.get("defined_kernels") or []
+            tkt = r.get("triton_kernel_timings") or []
+            timings_by_name = {t["name"]: t for t in tkt if t.get("name")}
             kernel_ids = []
+            kernel_cupti_ms = []
             kernel_sigs = set()
             tot_read = tot_write = tot_internal = tot_numel = tot_red = tot_int_edges = 0
             group_sizes = []
@@ -480,6 +483,11 @@ def main() -> None:
                     }
                 ksum = kernels_store[kid]["summary"]
                 kernel_ids.append(kid)
+                wn = dk.get("wrapper_name")
+                t_rec = timings_by_name.get(wn) if wn else None
+                kernel_cupti_ms.append(
+                    float(t_rec["avg_us"]) / 1000.0 if (t_rec and t_rec.get("avg_us", 0.0) > 0.0) else None
+                )
                 kernel_sigs.add(sig)
                 tot_read += ksum["read_bytes"]
                 tot_write += ksum["write_bytes"]
@@ -525,6 +533,7 @@ def main() -> None:
                 "triton_speedup_vs_baseline": (base_triton_ms / triton_ms) if (base_triton_ms and triton_ms > 0) else None,
                 "whole_speedup_vs_baseline": (base_latency_ms / lat_ms) if (base_latency_ms and lat_ms > 0) else None,
                 "kernel_ids": kernel_ids,
+                "kernel_cupti_ms": kernel_cupti_ms,
                 "tabular": tab,
             })
 

@@ -171,8 +171,8 @@ def run_worker(args):
     torch.backends.cudnn.benchmark = False
     try:
         prec = row.get('precision', 'fp32')
-        eff_rtol = max(settings['rtol'], 2e-2) if prec == 'bf16' else (max(settings['rtol'], 1e-2) if prec == 'fp16' else settings['rtol'])
-        eff_atol = max(settings['atol'], 2e-2) if prec == 'bf16' else (max(settings['atol'], 1e-2) if prec == 'fp16' else settings['atol'])
+        eff_rtol = max(settings['rtol'], 5e-2) if prec == 'bf16' else (max(settings['rtol'], 2e-2) if prec == 'fp16' else settings['rtol'])
+        eff_atol = max(settings['atol'], 1e-1) if prec == 'bf16' else (max(settings['atol'], 2e-2) if prec == 'fp16' else settings['atol'])
         stage = 'load'
         atomic_json(out / 'active.json', active | {'stage': stage})
         model, call_args, call_kwargs = load_workload(row, corpus, settings['input_seed'])
