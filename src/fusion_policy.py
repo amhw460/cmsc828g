@@ -1,5 +1,17 @@
-# Hooks into TorchInductor's Scheduler.fuse_nodes() and TritonScheduling.define_kernel()
-# so we can sample legal fusion partitions and record pre-fusion IR before codegen runs.
+"""
+TorchInductor fusion hooks and partition sampling utilities.
+
+Monkey-patches Scheduler.fuse_nodes(), GraphLowering.compile_to_module(), and
+TritonScheduling.define_kernel() inside a context manager so we can:
+  1. Serialize every pre-fusion SchedulerNode (reads, writes, shapes, dtypes,
+     origins, loop_ir) BEFORE any merges happen — this guarantees our GNN
+     features never leak post-codegen info.
+  2. Sample legal alternative fusion partitions (stock Inductor, unfused, or
+     random valid merges under stock or relaxed heuristics).
+  3. Map each emitted Triton kernel wrapper back to the exact pre-fusion nodes
+     inside it so CUPTI per-kernel timings line up with our kernel graphs.
+"""
+
 from contextlib import contextmanager
 import hashlib
 import inspect
@@ -8,14 +20,17 @@ import random
 
 
 class DuplicatePartition(Exception):
+    """Raised inside fuse_nodes() when a random rollout hits an already-seen partition."""
     pass
 
 
 def digest(value):
+    """Deterministic sha256 hex digest of any JSON-serializable structure."""
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
 
 
 def members(node):
+    """Return sorted tuple of base SchedulerNode names belonging to a (possibly fused) node."""
     if hasattr(node, 'get_names'):
         return tuple(sorted(node.get_names()))
     if hasattr(node, 'get_nodes'):
@@ -24,23 +39,31 @@ def members(node):
 
 
 def partition(nodes):
+    """Canonical representation of a fusion schedule: sorted list of sorted node-name groups."""
     return sorted([list(members(n)) for n in nodes])
 
 
 def _get_possible_fusions(scheduler, nodes):
+    """Handle minor PyTorch version differences in Scheduler.get_possible_fusions signature."""
     sig = inspect.signature(scheduler.get_possible_fusions)
     return scheduler.get_possible_fusions(nodes) if len(sig.parameters) >= 1 else scheduler.get_possible_fusions()
 
 
 def legal_candidates(scheduler, nodes=None, relaxed=False):
+    """
+    Enumerate all legal (a, b) node pairs that can be fused without creating a cycle.
+
+    In stock mode (relaxed=False) we only query Inductor's own get_possible_fusions().
+    In relaxed mode (relaxed=True) we also scan nearby pairs within a sliding window
+    via scheduler.can_fuse() directly, which surfaces legal merges that Inductor's
+    default score heuristic filters out.
+    """
     if nodes is None:
         nodes = list(scheduler.nodes)
     if not relaxed:
         pairs = [(a, b) for a, b in _get_possible_fusions(scheduler, nodes) if scheduler.can_fuse(a, b) and not scheduler.will_fusion_create_cycle(a, b)]
         return sorted(pairs, key=lambda p: (members(p[0]), members(p[1])))
 
-    # Relaxed mode checks nearby pairs directly with can_fuse() so random search can find
-    # legal merges that Inductor's default score heuristic normally skips
     nodes_list = list(nodes)
     window = len(nodes_list) if len(nodes_list) <= 64 else 32
     seen_keys, pairs = set(), []
@@ -62,7 +85,11 @@ def legal_candidates(scheduler, nodes=None, relaxed=False):
 
 
 def apply_merge(scheduler, nodes, pair, fused_class=None):
-    # Applies one legal fusion merge and keeps Inductor's scheduler bookkeeping in sync
+    """
+    Fuse one legal (left, right) pair and update all of Inductor's scheduler
+    bookkeeping (name_to_fused_node, topological order, redundant deps) so
+    subsequent can_fuse() checks and codegen stay valid.
+    """
     left, right = pair
     if not scheduler.can_fuse(left, right) or scheduler.will_fusion_create_cycle(left, right):
         raise RuntimeError('Fusion candidate became invalid')
@@ -92,6 +119,7 @@ def apply_merge(scheduler, nodes, pair, fused_class=None):
 
 
 def dep_record(dep):
+    """Serialize one Inductor MemoryDep / StarDep into a plain dict."""
     try:
         idx = str(dep.index)
     except (AttributeError, NotImplementedError):
@@ -104,7 +132,7 @@ def dep_record(dep):
 
 
 def node_record(node):
-    # Serialize a pre-fusion SchedulerNode (reads, writes, shapes, dtypes, origins, loop_ir)
+    """Serialize a SchedulerNode (reads, writes, component shapes/dtypes/origins, and loop_ir)."""
     rw = getattr(node, 'read_writes', None)
     reads = sorted([dep_record(d) for d in getattr(rw, 'reads', ())], key=str) if rw is not None else []
     writes = sorted([dep_record(d) for d in getattr(rw, 'writes', ())], key=str) if rw is not None else []
@@ -127,6 +155,7 @@ def node_record(node):
 
 
 def schedule_node_names(node_schedule):
+    """Extract base node names from the node_schedule passed to TritonScheduling.define_kernel()."""
     names = []
     for item in node_schedule or ():
         if hasattr(item, 'get_names'):
@@ -139,6 +168,13 @@ def schedule_node_names(node_schedule):
 
 
 class FusionCapture:
+    """
+    Context-managed Inductor hook that intercepts one compile_fx() call, applies
+    a fusion policy ('baseline', 'scheduler_unfused', or 'random'), skips
+    already-seen partitions early via DuplicatePartition, and logs pre-fusion IR
+    plus emitted Triton kernel mappings.
+    """
+
     def __init__(self, kind, seed, program_key, seen, on_partition=None, relax_heuristics=False):
         self.kind, self.seed, self.program_key = kind, seed, program_key
         self.seen, self.on_partition, self.relax_heuristics = set(seen), on_partition, bool(relax_heuristics)
@@ -146,6 +182,7 @@ class FusionCapture:
         self.code, self.module, self.defined_kernels = None, None, []
 
     def choose(self, scheduler, nodes, original_fuse, fused_class=None):
+        """Replacement for Scheduler.fuse_nodes(): record pre-fusion nodes, apply policy, check duplicates."""
         self.scheduler_calls += 1
         if self.scheduler_calls != 1:
             raise RuntimeError('Expected one forward scheduler graph; refusing ambiguous labels')
@@ -168,6 +205,7 @@ class FusionCapture:
                 current_nodes = list(scheduler.nodes)
             merge_budget = None
         else:
+            # Random policy picks a random merge budget and greedily applies valid merges one at a time
             rng = random.Random(self.seed)
             merge_budget = 0 if self.kind == 'scheduler_unfused' else rng.randrange(max(1, len(current_nodes)))
             for _ in range(merge_budget):
@@ -187,6 +225,7 @@ class FusionCapture:
             'scheduler_group_count': len(groups), 'merge_budget': merge_budget, 'merge_history': trace,
             'policy': self.kind, 'search_seed': self.seed, 'relaxed_heuristics': self.relax_heuristics,
         }
+        # Abort before Triton codegen if we already measured this exact partition
         if key in self.seen:
             self.duplicate = True
             raise DuplicatePartition(key)
@@ -197,7 +236,7 @@ class FusionCapture:
 
     @contextmanager
     def installed(self):
-        # Monkey-patch Inductor's scheduler + Triton kernel emitter for this compile call, then clean up
+        """Temporarily patch Inductor's scheduler, module compiler, and Triton kernel emitter."""
         from pathlib import Path
         from torch._inductor import scheduler as sched
         from torch._inductor.graph import GraphLowering

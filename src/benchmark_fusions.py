@@ -1,9 +1,25 @@
-# Whole-graph CUDA timing (CUDA Graph replay when possible) + CUPTI per-kernel Triton profiling.
+"""
+GPU benchmarking and CUPTI per-kernel profiling helpers.
+
+Used by both run_fusion_search.py (during dataset collection) and eval_top3_gpu.py
+(during live 5-fold GPU evaluation). Times whole-graph latency using CUDA Graph
+replay when possible to strip out Python/CPU launch jitter, and runs CUPTI
+profiling to separate Triton kernel runtime from cuBLAS/cuDNN extern ops.
+"""
+
 import statistics
 import time
 
 
 def benchmark(call, inputs, warmup=3, repeats=5, iterations=20, use_cudagraph=True):
+    """
+    Time a compiled callable on GPU using CUDA events and return median/mean/IQR
+    latency plus peak memory stats.
+
+    Captures `iterations` back-to-back calls into a single CUDAGraph when possible
+    so host launch overhead doesn't swamp small fusion differences. Falls back to
+    a normal loop if the graph contains non-capturable ops.
+    """
     import torch
     for _ in range(warmup):
         call(*inputs)
@@ -11,10 +27,10 @@ def benchmark(call, inputs, warmup=3, repeats=5, iterations=20, use_cudagraph=Tr
     torch.cuda.reset_peak_memory_stats()
     allocated_before = torch.cuda.memory_allocated()
 
-    # Capture a CUDA graph so CPU launch overhead doesn't drown out small kernel differences
     graph, cg_err = None, None
     if use_cudagraph and hasattr(torch.cuda, 'CUDAGraph'):
         try:
+            # Warm up once on a side stream before capture (PyTorch CUDAGraph requirement)
             s = torch.cuda.Stream()
             s.wait_stream(torch.cuda.current_stream())
             with torch.cuda.stream(s):
@@ -70,7 +86,12 @@ def benchmark(call, inputs, warmup=3, repeats=5, iterations=20, use_cudagraph=Tr
 
 
 def profile_kernels(call, inputs, iterations=10):
-    # Separate Triton kernel time from cuBLAS/cuDNN extern kernels using CUPTI
+    """
+    Profile `iterations` runs with PyTorch's CUPTI profiler and split GPU time
+    into Triton kernels (key contains 'triton_') vs. extern kernels (cuBLAS/cuDNN).
+    Returns per-kernel average times (used to supervise individual kernels during
+    GNN training) along with total Triton and extern ms per call.
+    """
     import torch
     from torch.profiler import profile, ProfilerActivity
     torch.cuda.synchronize()
@@ -107,6 +128,7 @@ def profile_kernels(call, inputs, iterations=10):
 
 
 def _resolve_autotuner_class():
+    """Locate Inductor's CachingAutotuner class across PyTorch 2.x module paths."""
     for mod_name in ('torch._inductor.runtime.triton_heuristics', 'torch._inductor.triton_heuristics', 'torch._inductor.triton_ops.autotune'):
         try:
             cls = getattr(__import__(mod_name, fromlist=['CachingAutotuner']), 'CachingAutotuner', None)
@@ -118,7 +140,7 @@ def _resolve_autotuner_class():
 
 
 def selected_launch_configs(module, autotuner_class=None):
-    # Grab the Triton launch configs (block sizes, warps, stages) picked by Inductor's autotuner
+    """Inspect a compiled Inductor module and record the Triton launch configs (block sizes, warps, stages) it picked."""
     if module is None:
         return []
     autotuner_class = autotuner_class or _resolve_autotuner_class()

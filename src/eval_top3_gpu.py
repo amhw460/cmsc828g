@@ -1,6 +1,19 @@
 #!/usr/bin/env python3
-# Live GPU 5-fold Top-3 + Stock evaluation harness: compiles stock torch.compile + the GNN's
-# top-K candidate partitions in isolated subprocesses and benchmarks actual end-to-end speedups.
+"""
+Live GPU 5-fold Top-K + Stock compiler evaluation harness.
+
+End-to-end validation of our learned cost model inside real TorchInductor runs:
+for each held-out workload, spawns an isolated GPU subprocess with its own
+Inductor/Triton cache directory that:
+  1. Compiles and benchmarks stock torch.compile as the baseline.
+  2. Samples candidate fusion partitions on CPU and uses that fold's unseen
+     3-seed GNN ensemble to pick the top-K candidates.
+  3. Compiles, verifies correctness, and benchmarks each top-K candidate on GPU,
+     keeping the fastest latency vs. stock (plus full compile-time overhead).
+
+Supports multi-GPU parallelism (--num-gpus) and crash-safe resumption (--resume).
+"""
+
 from __future__ import annotations
 
 import argparse
@@ -24,10 +37,12 @@ TOP_FAMILIES = {
 
 
 class _SearchComplete(Exception):
+    """Control-flow exception to abort compile_fx() right after CPU candidate scoring."""
     pass
 
 
 def _atomic_json(path: Path, obj: dict) -> None:
+    """Write JSON via a temp file + rename so workers never leave half-written state."""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(json.dumps(obj, indent=2, allow_nan=False) + "\n")
@@ -35,12 +50,14 @@ def _atomic_json(path: Path, obj: dict) -> None:
 
 
 def _append_jsonl(path: Path, obj: dict) -> None:
+    """Append one JSON record and fsync so completed workloads survive hard kills."""
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a") as f:
         f.write(json.dumps(obj, allow_nan=False) + "\n"); f.flush(); os.fsync(f.fileno())
 
 
 def _read_jsonl(path: Path) -> list[dict]:
+    """Read previously completed JSONL records (silently skipping blank/corrupted lines)."""
     if not path.exists():
         return []
     out = []
@@ -54,11 +71,13 @@ def _read_jsonl(path: Path) -> list[dict]:
 
 
 def _geomean(vals) -> float:
+    """Geometric mean over positive finite speedup ratios."""
     clean = [v for v in vals if v is not None and math.isfinite(v) and v > 0]
     return float(math.exp(sum(math.log(v) for v in clean) / len(clean))) if clean else 1.0
 
 
 def _load_workloads(fivefold_csv, manifest_jsonl, fold_map_json, ckpt_dir, model_name="roofline_gine_listmle", seeds=(42, 43, 44), top_families_only=False, program_ids=None, limit=None):
+    """Pair each workload from the 5-fold CSV with its manifest row and its held-out fold's checkpoints."""
     manifest_by_id = {row["id"]: row for line in manifest_jsonl.read_text().splitlines() if line.strip() and (row := json.loads(line))}
     fam_to_fold = json.loads(fold_map_json.read_text())["family_to_fold"]
 
@@ -77,6 +96,13 @@ def _load_workloads(fivefold_csv, manifest_jsonl, fold_map_json, ckpt_dir, model
 
 
 def _run_worker(request_path: Path) -> None:
+    """
+    Subprocess worker that evaluates one workload on a single GPU:
+      1. Captures the fullgraph FX trace and eager reference output.
+      2. Compiles + benchmarks stock torch.compile.
+      3. Runs CPU partition search + GNN scoring (aborting before Triton codegen).
+      4. Compiles + verifies + benchmarks the GNN's top-K candidates and writes result.json.
+    """
     import torch, torch._dynamo
     from torch._inductor import config, metrics, scheduler as sched
     from torch._inductor.compile_fx import compile_fx
@@ -159,6 +185,7 @@ def _run_worker(request_path: Path) -> None:
                 seen.add(udig); cands.append({"policy": "unfused", "trace": [], "groups": groups_of(unfused), "digest": udig})
 
             t_gen = time.perf_counter()
+            # Deterministic per-program seed so reruns sample the exact same candidate pool
             rng = random.Random(settings["seed"] + int(digest(pid)[:8], 16))
             fusable_n = sum(1 for n in cur if _is_fusable_kernel_node(n))
             for attempt in range(int(settings["num_candidates"]) * 2):
@@ -250,6 +277,7 @@ def _run_worker(request_path: Path) -> None:
 
 
 def _run_one_workload_subprocess(item, gpu_id, out_dir, corpus, settings, timeout_s):
+    """Spawn an isolated worker process on `gpu_id` with a fresh temp cache dir and hard timeout."""
     pid = item["program_id"]
     work_dir = out_dir / "work" / pid
     work_dir.mkdir(parents=True, exist_ok=True)
@@ -257,6 +285,7 @@ def _run_one_workload_subprocess(item, gpu_id, out_dir, corpus, settings, timeou
     log_path.parent.mkdir(parents=True, exist_ok=True)
     _atomic_json(req_path, {"item": item, "corpus": str(corpus), "settings": settings, "result_path": str(res_path)})
 
+    # Give each workload a clean Inductor/Triton cache so cached kernels never distort compile-time ratios
     cache_root = Path(tempfile.mkdtemp(prefix=f"gnn_top3_{pid[:24]}_"))
     env = os.environ.copy()
     env.update(CUDA_VISIBLE_DEVICES=str(gpu_id), TORCHINDUCTOR_CACHE_DIR=str(cache_root / "inductor"), TRITON_CACHE_DIR=str(cache_root / "triton"))
@@ -281,6 +310,7 @@ def _run_one_workload_subprocess(item, gpu_id, out_dir, corpus, settings, timeou
 
 
 def _summarize(results: list[dict], out_dir: Path) -> None:
+    """Write summary.csv and print geomean speedups and compile-time overhead."""
     passed = [r for r in results if r.get("status") == "passed"]
     csv_path = out_dir / "summary.csv"
     fields = [
@@ -305,6 +335,7 @@ def _summarize(results: list[dict], out_dir: Path) -> None:
 
 
 def main() -> None:
+    """CLI entry point: dispatches workloads across available GPUs and aggregates results."""
     p = argparse.ArgumentParser()
     p.add_argument("--fivefold-csv", type=Path, default=PROJECT_ROOT / "results/cost-model/fivefold_top3_per_program.csv")
     p.add_argument("--manifest", type=Path, default=PROJECT_ROOT / "data/unified-corpus/manifest.jsonl")

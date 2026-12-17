@@ -1,6 +1,20 @@
 #!/usr/bin/env python3
-# Turns collected fusion runs into leak-free pre-fusion kernel graphs (dataset.json.gz).
-# Everything here comes strictly from pre_fusion_nodes (before codegen) and preserves our family splits.
+"""
+Pre-fusion kernel graph builder (raw A100 shard logs -> dataset.json.gz).
+
+Reads collected fusion trials from results/lambda-unified-pt29-bf16-a100/ and
+turns every emitted Triton kernel into a 55-dim-node, 4-dim-edge directed graph
+representing the pre-fusion SchedulerNodes fused into that kernel.
+
+Key design rules:
+  - Strictly leak-free: all features come from `pre_fusion_nodes` captured BEFORE
+    codegen (no Triton block sizes, num_warps, or post-compile hashes).
+  - Preserves family-grouped train/val/test splits from assignments.csv so no
+    model architecture family ever straddles splits.
+  - Deduplicates identical kernels per program using a canonical hash of their
+    pre-fusion graph features and stores per-kernel CUPTI timings when available.
+"""
+
 from __future__ import annotations
 
 import argparse
@@ -16,6 +30,7 @@ import re
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
+# Fixed 25-op vocabulary extracted from Inductor loop_ir + FX origin names
 OP_VOCAB = [
     "add", "sub", "mul", "div", "exp", "log", "sqrt", "rsqrt",
     "relu", "tanh", "sigmoid", "gelu", "erf", "max", "min", "sum", "mean",
@@ -37,6 +52,7 @@ DTYPE_BYTES = {
 
 
 def safe_int(x) -> int:
+    """Convert symbolic/string dim sizes to int, defaulting to 1 when unparseable."""
     try:
         return int(x)
     except (TypeError, ValueError):
@@ -44,6 +60,7 @@ def safe_int(x) -> int:
 
 
 def prod_int(dims) -> int:
+    """Product of positive integer dimensions (returns 1 for empty/scalar shapes)."""
     out = 1
     for d in dims or ():
         out *= max(1, safe_int(d))
@@ -51,11 +68,13 @@ def prod_int(dims) -> int:
 
 
 def parse_iteration_space(loop_ir: str, fallback_numel: int) -> tuple[int, int]:
+    """Parse Inductor's `.group.iteration = (iter_y, iter_r)` tuple from loop_ir."""
     m = _ITERATION_RE.search(loop_ir)
     return (max(1, int(m.group(1))), max(1, int(m.group(2)))) if m else (max(1, fallback_numel), 1)
 
 
 def is_broadcast_or_strided_dep(dep: dict, node_numel: int) -> tuple[bool, bool]:
+    """Classify a MemoryDep's index expression as (is_broadcast, is_strided)."""
     idx = str(dep.get("index", "")).strip()
     if not idx or "built-in" in idx:
         return False, False
@@ -70,7 +89,11 @@ def is_broadcast_or_strided_dep(dep: dict, node_numel: int) -> tuple[bool, bool]
 
 
 def estimate_dep_bytes(dep: dict, fallback_numel: int, fallback_elem_bytes: int, buf_elem_bytes: dict[str, int]) -> int:
-    # Estimate bytes moved by a MemoryDep; handles broadcast dims so we don't overcount 1D bias reads
+    """
+    Estimate HBM bytes moved by one MemoryDep.
+    Handles broadcast indexing (e.g., `c1` or scalar `0`) so 1D bias/scale reads
+    aren't inflated by the full broadcast iteration space.
+    """
     eb = buf_elem_bytes.get(dep.get("buffer", ""), fallback_elem_bytes)
     sz = [safe_int(x) for x in (dep.get("size") or [])]
     if not sz:
@@ -85,13 +108,25 @@ def estimate_dep_bytes(dep: dict, fallback_numel: int, fallback_elem_bytes: int,
 
 
 def extract_op_presence(loop_ir: str, origins: list[str]) -> list[float]:
+    """Build a 25-dim multi-hot vector indicating which ops from OP_VOCAB appear in this node."""
     ir_ops = {name.lower() for name in _IR_OP_CALL_RE.findall(loop_ir)}
     norm_origins = " ".join(re.sub(r"_\d+$", "", str(o).lower()) for o in origins)
     return [1.0 if (op in ir_ops or bool(_OP_WORD_PATTERNS[op].search(norm_origins))) else 0.0 for op in OP_VOCAB]
 
 
 def parse_node_features(node: dict, buf_elem_bytes: dict[str, int] | None = None) -> tuple[list[float], dict]:
-    # Convert one pre-fusion SchedulerNode into a 55-dim feature vector
+    """
+    Convert one pre-fusion SchedulerNode dict into a 55-dim feature vector plus
+    raw byte/numel metadata used when assembling kernel-level roofline stats.
+
+    Feature layout (55 dims total):
+      - 4 dims: node kind one-hot (SchedulerNode, Extern, Nop, other)
+      - 6 dims: dtype one-hot (fp32, fp16, bf16, int, bool, other)
+      - 14 dims: log-scaled numel, iteration space (y, r), elem_bytes, read/write
+                 bytes, read/write counts, rank, contiguity, broadcast/strided flags
+      - 6 dims: log1p-padded tensor shape (up to 6D)
+      - 25 dims: OP_VOCAB multi-hot op presence
+    """
     buf_elem_bytes = buf_elem_bytes or {}
     comps = node.get("components") or [{}]
     c0, kind = comps[0], node.get("kind", "")
@@ -109,7 +144,7 @@ def parse_node_features(node: dict, buf_elem_bytes: dict[str, int] | None = None
     reads, writes = node.get("reads") or [], node.get("writes") or []
     read_bytes = sum(estimate_dep_bytes(d, numel, elem_bytes, buf_elem_bytes) for d in reads)
 
-    # Reductions emit two MemoryDeps per write (full scratch + actual output), so take min bytes per buffer
+    # Reductions emit two MemoryDeps per write (full scratch + reduced output), so take min bytes per buffer
     write_by_buf: dict[str, int] = {}
     for d in writes:
         buf, b = d.get("buffer") or "", estimate_dep_bytes(d, numel, elem_bytes, buf_elem_bytes)
@@ -148,7 +183,7 @@ def parse_node_features(node: dict, buf_elem_bytes: dict[str, int] | None = None
 
 
 def canonical_kernel_signature(graph: dict) -> str:
-    # Deterministic hash purely from pre-fusion graph features (never Triton codegen hashes)
+    """24-char deterministic hash computed purely from pre-fusion node/edge features."""
     payload = {
         "x": [[round(v, 5) for v in row] for row in graph["x"]],
         "edge_index": graph["edge_index"],
@@ -158,6 +193,7 @@ def canonical_kernel_signature(graph: dict) -> str:
 
 
 def build_buffer_dtype_map(pre_nodes: list[dict]) -> dict[str, int]:
+    """Map every buffer name in the graph to its element byte width so cross-dtype reads are sized accurately."""
     buf_bytes: dict[str, int] = {}
     for pn in pre_nodes:
         eb = DTYPE_BYTES.get((pn.get("components") or [{}])[0].get("dtype", "torch.float32"), 4)
@@ -170,7 +206,15 @@ def build_buffer_dtype_map(pre_nodes: list[dict]) -> dict[str, int]:
 
 
 def build_kernel_graph(node_names: list[str], pre_by_name: dict[str, dict], buf_elem_bytes: dict[str, int] | None = None) -> tuple[dict, dict]:
-    # Build one fused kernel's op graph; edges represent buffers passed in registers/SRAM instead of HBM
+    """
+    Assemble one fused Triton kernel's op graph and external HBM byte summary.
+
+    Nodes are the pre-fusion SchedulerNodes fused into this kernel. Edges connect
+    producer -> consumer pairs that share an intermediate buffer kept in registers/SRAM
+    instead of spilling to HBM (with bidirectional edges and explicit direction flags
+    so GINEConv can propagate context both ways). Only reads/writes that cross the
+    kernel boundary count toward external `read_bytes` / `write_bytes`.
+    """
     buf_elem_bytes = buf_elem_bytes or {}
     ordered, seen = [], set()
     for n in node_names:
@@ -200,12 +244,12 @@ def build_kernel_graph(node_names: list[str], pre_by_name: dict[str, dict], buf_
             b = r.get("buffer")
             eb = estimate_dep_bytes(r, meta["numel"], meta["elem_bytes"], buf_elem_bytes)
             if b in writer_of and writer_of[b] != v:
+                # Buffer produced and consumed inside the same fused kernel -> internal edge, no HBM traffic
                 u = writer_of[b]
                 internally_consumed.add(b)
                 internal_bytes += eb; internal_edges += 1
                 bcast, strided = is_broadcast_or_strided_dep(r, meta["numel"])
                 nc = 1.0 if (bcast or strided) else 0.0
-                # Add bidirectional edges with explicit direction flags so GINEConv knows producer -> consumer
                 src_edges.extend([u, v]); dst_edges.extend([v, u])
                 edge_attrs.append([1.0, 0.0, math.log1p(eb), nc])
                 edge_attrs.append([0.0, 1.0, math.log1p(eb), nc])
@@ -226,6 +270,7 @@ def build_kernel_graph(node_names: list[str], pre_by_name: dict[str, dict], buf_
 
 
 def resplit_80_10_10(workloads: list[dict], seed: int = 42) -> dict[str, str]:
+    """Stratified 80/10/10 family-grouped split fallback (used only with --split-mode resplit)."""
     rng = random.Random(seed)
     fam_to_split: dict[str, str] = {}
     for sg, level in sorted({(w.get("source_group", ""), w["level"]) for w in workloads}):
@@ -244,6 +289,7 @@ def resplit_80_10_10(workloads: list[dict], seed: int = 42) -> dict[str, str]:
 
 
 def load_assignments(path: Path) -> dict[str, dict]:
+    """Load program family, split, batch_scale, source_group, and overlap metadata from assignments.csv."""
     fam_meta: dict[str, dict] = {}
     with path.open(encoding="utf-8") as f:
         for r in csv.DictReader(f):
@@ -258,6 +304,7 @@ def load_assignments(path: Path) -> dict[str, dict]:
 
 
 def main() -> None:
+    """CLI entry point: scan all shard trials.jsonl files, build kernel graphs, and write dataset.json.gz."""
     p = argparse.ArgumentParser()
     p.add_argument("--results", type=Path, default=PROJECT_ROOT / "results/lambda-unified-pt29-bf16-a100")
     p.add_argument("--assignments", type=Path, default=PROJECT_ROOT / "data/unified-splits/assignments.csv")
@@ -300,7 +347,7 @@ def main() -> None:
     kernels_store, configs_out = {}, []
     for w in workloads_meta:
         pid, pdir, sp, trials = w["program_id"], prog_dirs[w["program_id"]], split_map[w["program_id"]], prog_trials[w["program_id"]]
-        # Pre-fusion nodes are identical across all partitions of the same program, so read once
+        # Pre-fusion nodes are identical across all partitions of the same program, so read them once
         pre_nodes = json.loads(gzip.open(pdir / trials[0]["ir_file"], "rt").read()).get("pre_fusion_nodes") or []
         buf_elem_bytes = build_buffer_dtype_map(pre_nodes)
         pre_by_name = {m: pn for pn in pre_nodes for m in (pn.get("members") or [])}
@@ -354,7 +401,7 @@ def main() -> None:
         json.dump({"schema": "pre-fusion-kernel-graphs-v2", "node_feat_dim": node_feat_dim, "edge_feat_dim": 4, "op_vocab": OP_VOCAB, "kernels": kernels_store, "configs": configs_out}, f)
     (args.out / "splits.json").write_text(json.dumps(split_map, indent=2) + "\n", encoding="utf-8")
 
-    # Print quick split summary so we can sanity check counts and headroom
+    # Print quick split summary so we can sanity check counts and unseen kernel sigs
     by_sp_cfgs, by_sp_sigs, by_prog_cfgs, by_sp_progs = defaultdict(list), defaultdict(set), defaultdict(list), defaultdict(list)
     for c in configs_out:
         by_sp_cfgs[c["split"]].append(c); by_prog_cfgs[c["program_id"]].append(c)

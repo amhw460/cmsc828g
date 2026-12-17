@@ -1,6 +1,27 @@
 #!/usr/bin/env python3
-# Additive per-kernel GNN cost model trainer/evaluator for TorchInductor + Triton fusion.
-# Predicts each Triton kernel's runtime g(k) and sums over a partition f(P) = sum(g(k)).
+"""
+Additive per-kernel GNN cost model trainer and evaluator for TorchInductor fusion.
+
+Instead of predicting whole-program latency directly from a monolithic graph, we
+model a fusion partition P as the sum of its individual Triton kernel runtimes:
+    f(P) = sum_{k in P} g(k)
+
+Each kernel k is encoded from its pre-fusion SchedulerNode graph (55-dim nodes,
+4-dim edges) using DeepSets, GraphSAGE, GINEConv, or our best model:
+Roofline-GINE, which starts from a learned 3-parameter physical roofline prior
+(a * HBM_bytes + b * numel + c * launches) and predicts a bounded multiplicative
+residual via GINEConv.
+
+Training combines three signals:
+  1. Partition-level log-MSE on total Triton runtime (inverse family-weighted).
+  2. Per-kernel log-MSE directly against CUPTI kernel timings.
+  3. Within-workload ListMLE ranking loss so the model gets the relative ordering
+     of candidate partitions right (not just absolute ms).
+
+Supports both fixed train/val/test evaluation and family-grouped K-fold CV
+(--cv-folds 5) where every model architecture family is 100% unseen when tested.
+"""
+
 from __future__ import annotations
 
 import argparse
@@ -23,16 +44,18 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 
 def set_seed(seed: int) -> None:
+    """Seed Python, NumPy, and PyTorch RNGs for reproducible runs."""
     random.seed(seed); np.random.seed(seed); torch.manual_seed(seed)
 
 
 def load_dataset(path: Path) -> dict:
+    """Load the gzipped pre-fusion kernel graph dataset produced by build_kernel_graphs.py."""
     with gzip.open(path, "rt", encoding="utf-8") as f:
         return json.load(f)
 
 
 def compute_family_weights(configs: list[dict]) -> np.ndarray:
-    # Inverse family frequency weighting so big architecture families don't dominate the loss
+    """Inverse family-frequency weights (mean 1.0) so large families don't dominate the loss."""
     counts = defaultdict(int)
     for c in configs:
         counts[c["family"]] += 1
@@ -41,7 +64,7 @@ def compute_family_weights(configs: list[dict]) -> np.ndarray:
 
 
 def compute_norm_stats(train_configs, kernels):
-    # Strictly fit node/edge normalization on train kernels only to avoid any val/test leakage
+    """Fit node/edge standardization stats strictly on training kernels (zero val/test leakage)."""
     train_kids = {kid for c in train_configs for kid in c["kernel_ids"]}
     xs, es = [], []
     for kid in sorted(train_kids):
@@ -61,7 +84,11 @@ def compute_norm_stats(train_configs, kernels):
 
 
 def prepare_split_tensors(configs, kernels, x_mean, x_std, e_mean, e_std):
-    # Pack all unique kernels in a split into one flat graph batch + config-to-kernel index arrays
+    """
+    Pack all unique kernels in a split into one flat graph batch plus config-to-kernel
+    index arrays so an entire epoch runs as a single vectorized forward pass.
+    Also aggregates per-kernel CUPTI median timings strictly within this split.
+    """
     unique_kids, kid_to_idx, cfg_idx_list, kern_idx_list = [], {}, [], []
     fam_w = compute_family_weights(configs).astype(np.float32)
     k_obs_ms, k_obs_w = [], []
@@ -81,6 +108,7 @@ def prepare_split_tensors(configs, kernels, x_mean, x_std, e_mean, e_std):
         g, ksum = kernels[kid]["graph"], kernels[kid]["summary"]
         x = (np.asarray(g["x"], dtype=np.float32) - x_mean) / x_std
         xs.append(x); n2k.append(np.full(len(x), ki, dtype=np.int64))
+        # Physical roofline features per kernel: [HBM GB, 10M elements, launch_const=1.0]
         k_phys.append([float(ksum.get("read_bytes", 0) + ksum.get("write_bytes", 0)) / 1e9, float(ksum.get("numel", 0)) / 1e7, 1.0])
         ei = g.get("edge_index")
         if ei and len(ei[0]) > 0:
@@ -121,6 +149,7 @@ def prepare_split_tensors(configs, kernels, x_mean, x_std, e_mean, e_std):
 
 
 def scatter_sum_and_max(h: torch.Tensor, index: torch.Tensor, num_groups: int) -> torch.Tensor:
+    """Pool node embeddings into kernel embeddings by concatenating sum-pool and max-pool."""
     dim = h.size(1)
     s = torch.zeros(num_groups, dim, dtype=h.dtype, device=h.device)
     s.index_add_(0, index, h)
@@ -130,6 +159,8 @@ def scatter_sum_and_max(h: torch.Tensor, index: torch.Tensor, num_groups: int) -
 
 
 class GraphSAGELayer(nn.Module):
+    """Mean-aggregation GraphSAGE layer (baseline that ignores edge attributes)."""
+
     def __init__(self, hidden_dim: int, dropout: float = 0.15) -> None:
         super().__init__()
         self.lin_self, self.lin_neigh = nn.Linear(hidden_dim, hidden_dim), nn.Linear(hidden_dim, hidden_dim)
@@ -145,7 +176,8 @@ class GraphSAGELayer(nn.Module):
 
 
 class GINEConvLayer(nn.Module):
-    # Edge-aware message passing (relays buffer bytes, direction, and stridedness along fusion edges)
+    """Edge-aware GINEConv layer that injects fusion edge features (direction, bytes, stridedness) into messages."""
+
     def __init__(self, hidden_dim: int, edge_dim: int = 4, dropout: float = 0.15) -> None:
         super().__init__()
         self.edge_proj, self.eps = nn.Linear(edge_dim, hidden_dim), nn.Parameter(torch.zeros(1))
@@ -160,6 +192,15 @@ class GINEConvLayer(nn.Module):
 
 
 class AdditiveKernelNet(nn.Module):
+    """
+    Per-kernel runtime predictor summed over all kernels in a fusion partition.
+
+    Supports `deepsets`, `graphsage`, `gine`, and `roofline_gine`. In `roofline_gine`,
+    each kernel's runtime is `roofline_prior(k) * exp(2 * tanh(gnn_residual(k)))`,
+    initialized with a zero residual head so training starts on the physical roofline
+    curve and smoothly learns fusion-specific corrections.
+    """
+
     def __init__(self, in_dim, edge_dim=4, hidden_dim=64, num_layers=2, dropout=0.15, arch="gine", roofline_init=None):
         super().__init__()
         self.arch, self.use_roofline = arch, arch.startswith("roofline_")
@@ -175,7 +216,6 @@ class AdditiveKernelNet(nn.Module):
 
         self.head = nn.Sequential(nn.Linear(hidden_dim * 2, hidden_dim // 2), nn.ReLU(), nn.Linear(hidden_dim // 2, 1))
         if self.use_roofline:
-            # Start right on the 3-param roofline formula (zero-init residual head) so the GNN only learns corrections
             init = np.array([0.8, 0.01, 0.008], dtype=np.float32) if roofline_init is None else roofline_init
             self.roofline_raw = nn.Parameter(torch.tensor(np.log(np.expm1(np.clip(init, 1e-5, None))), dtype=torch.float32))
             nn.init.zeros_(self.head[-1].weight); nn.init.zeros_(self.head[-1].bias)
@@ -183,6 +223,7 @@ class AdditiveKernelNet(nn.Module):
             nn.init.normal_(self.head[-1].weight, std=0.02); nn.init.constant_(self.head[-1].bias, 0.0)
 
     def forward(self, batch, return_kernel_times=False):
+        """Predict per-config total Triton ms (and optionally per-kernel ms for CUPTI supervision)."""
         h = self.input_proj(batch["x"])
         for layer in self.layers:
             h = (h + layer(h)) if self.arch == "deepsets" else layer(h, batch["src"], batch["dst"], batch["edge_attr"])
@@ -200,7 +241,10 @@ class AdditiveKernelNet(nn.Module):
 
 
 def compute_listmle_loss(pred_ms, true_ms, prog_groups):
-    # Plackett-Luce ranking loss within each model's candidate pool (lower runtime = higher score)
+    """
+    Plackett-Luce ListMLE ranking loss computed independently within each workload's
+    candidate pool. Uses `-log(pred_ms)` as score so faster partitions rank higher.
+    """
     if not prog_groups:
         return torch.tensor(0.0, dtype=pred_ms.dtype, device=pred_ms.device)
     scores = -torch.log(pred_ms.clamp(min=1e-6))
@@ -213,6 +257,11 @@ def compute_listmle_loss(pred_ms, true_ms, prog_groups):
 
 
 def evaluate_predictions(configs, preds, rank_only=False):
+    """
+    Compute regression accuracy (log-RMSE, MAPE) and within-workload ranking /
+    compiler-selection metrics (Kendall's Tau, Spearman's Rho, Top-1/Top-5 regret,
+    geomean Triton & whole-model speedups vs. stock torch.compile, and regressions).
+    """
     y_true, y_pred = np.array([c["triton_total_ms"] for c in configs], dtype=np.float64), np.asarray(preds, dtype=np.float64)
     if rank_only:
         log_rmse = mape = float("nan")
@@ -269,6 +318,7 @@ def evaluate_predictions(configs, preds, rank_only=False):
 
 
 def evaluate_by_batch_scale(configs, preds, rank_only=False):
+    """Break down test metrics separately across 0.5x, 1x, 2x, and 4x batch scales."""
     preds_arr = np.asarray(preds, dtype=np.float64)
     return {f"{sc:g}x": evaluate_predictions([configs[i] for i in idxs], preds_arr[idxs], rank_only=rank_only)
             for sc in sorted({float(c["batch_scale"]) for c in configs})
@@ -276,7 +326,11 @@ def evaluate_by_batch_scale(configs, preds, rank_only=False):
 
 
 def evaluate_topk_with_stock(configs, preds, k=3):
-    # Simulate Top-K + Stock autotuning: compile the GNN's top K picks plus stock torch.compile and keep the fastest
+    """
+    Simulate Top-K + Stock autotuning on offline measured pools: take the GNN's
+    top-K lowest-predicted partitions plus stock torch.compile and pick the fastest
+    actual measured latency (guarantees zero regressions vs. stock).
+    """
     preds_arr = np.asarray(preds, dtype=np.float64)
     by_prog = defaultdict(list)
     for i, c in enumerate(configs):
@@ -322,7 +376,7 @@ def evaluate_topk_with_stock(configs, preds, k=3):
 
 
 def run_roofline_baseline(train_cfgs, eval_cfgs_map):
-    # Simple 3-param physical baseline: a*bytes + b*numel + c*launches (fit in log space)
+    """Fit a 3-parameter physical roofline baseline (`a*HBM_GB + b*10M_elems + c*launches`) in log space."""
     feats = lambda cfgs: torch.from_numpy(np.array([[c["tabular"]["total_bytes_raw"] / 1e9, c["tabular"]["total_numel_raw"] / 1e7, c["tabular"]["num_triton_launches"]] for c in cfgs], dtype=np.float32))
     X_tr, y_tr = feats(train_cfgs), torch.tensor([c["triton_total_ms"] for c in train_cfgs], dtype=torch.float32)
     w_tr = torch.from_numpy(compute_family_weights(train_cfgs).astype(np.float32))
@@ -341,13 +395,19 @@ def run_roofline_baseline(train_cfgs, eval_cfgs_map):
 
 
 def train_additive_nn(train_cfgs, train_packed, val_packed, test_packed, val_cfgs, in_dim, arch, listmle_weight=0.0, rank_target="triton_total_ms", kernel_mse_weight=1.0, batch_sampling="one_fixed", roofline_init=None, hidden_dim=64, num_layers=2, dropout=0.15, epochs=120, lr=3e-3, weight_decay=1e-3, seed=42):
+    """
+    Train one seed of AdditiveKernelNet with AdamW + cosine LR schedule.
+
+    Selects the best checkpoint by validation `kendall_tau - 0.15 * log_rmse`.
+    When `batch_sampling='one_fixed'`, each base program contributes only one
+    randomly chosen batch scale per seed so batch-size copies don't cause overfitting.
+    """
     set_seed(seed)
     rng = random.Random(seed)
     model = AdditiveKernelNet(in_dim, val_packed["edge_attr"].size(1), hidden_dim, num_layers, dropout, arch, roofline_init)
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs)
 
-    # one_fixed picks 1 random batch scale per base model per seed so the model doesn't overfit batch-size copies
     fixed_scale = None
     if batch_sampling == "one_fixed":
         by_base = defaultdict(set)
@@ -384,7 +444,7 @@ def train_additive_nn(train_cfgs, train_packed, val_packed, test_packed, val_cfg
             loss = (w_b * (torch.log(pred) - log_y_b) ** 2).sum() / w_b.sum().clamp(min=1e-6)
             km, prog_groups = b["y_kernel_mask"], b["multi_prog_groups"]
 
-        # Supervise individual kernels directly with CUPTI times + optional ListMLE ranking loss
+        # Add direct per-kernel CUPTI supervision + within-workload ListMLE ranking loss
         if kernel_mse_weight > 0.0 and km.any():
             kw = b["kern_fam_weights"][km]
             loss = loss + kernel_mse_weight * ((kw * (torch.log(pred_k[km]) - torch.log(b["y_kernel"][km].clamp(min=1e-6))) ** 2).sum() / kw.sum().clamp(min=1e-6))
@@ -409,7 +469,12 @@ def train_additive_nn(train_cfgs, train_packed, val_packed, test_packed, val_cfg
 
 
 def run_kfold_cv(configs, kernels, in_dim, nn_specs, args):
-    # Family-grouped K-fold CV: every model family is 100% unseen when evaluated in its test fold
+    """
+    Run family-grouped K-fold cross-validation across all families in the dataset.
+    For each fold f, fold f is held out for test, fold (f+1)%K is validation, and
+    the remaining K-2 folds are train. Saves fold checkpoints, fold_map.json,
+    per-program Top-3 + Stock CSV, and out-of-fold summary JSON.
+    """
     t0, k = time.time(), args.cv_folds
     if args.fold_map and args.fold_map.exists():
         fam_to_fold = json.loads(args.fold_map.read_text(encoding="utf-8"))["family_to_fold"]
@@ -471,6 +536,7 @@ def run_kfold_cv(configs, kernels, in_dim, nn_specs, args):
 
 
 def print_table(title, rows):
+    """Print a compact comparison table of regression and ranking metrics across models."""
     print(f"\n=== {title} ===")
     hdr = f"{'Model':<26} | {'logRMSE':>7} | {'MAPE%':>6} | {'Tau':>6} | {'FamTau':>6} | {'Top1%':>6} | {'Top5%':>6} | {'TriSpd':>6} | {'WhlSpd':>6} | {'Regr':>7}"
     print(hdr); print("-" * len(hdr))
@@ -481,6 +547,7 @@ def print_table(title, rows):
 
 
 def main() -> None:
+    """CLI entry point for fixed-split training or K-fold CV across model suites."""
     p = argparse.ArgumentParser()
     p.add_argument("--dataset", type=Path, default=PROJECT_ROOT / "data/unified-pt29-bf16-graphs/dataset.json.gz")
     p.add_argument("--out", type=Path, default=PROJECT_ROOT / "results/cost-model")

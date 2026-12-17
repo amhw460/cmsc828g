@@ -1,6 +1,21 @@
 #!/usr/bin/env python3
-# Drop-in TorchInductor pass: generates candidate fusion partitions on CPU, scores them in ~1-2ms
-# with our 3-seed GNN ensemble, and only overrides stock torch.compile if predicted gain beats safety_margin.
+"""
+Drop-in TorchInductor compiler pass powered by our trained GNN cost model.
+
+Intercepts Scheduler.fuse_nodes() before Triton codegen runs:
+  1. Generates candidate legal fusion partitions on CPU (stock Inductor, unfused,
+     and random relaxed-heuristic rollouts).
+  2. Deduplicates identical kernels across all candidates and scores the whole
+     pool in one batched CPU forward pass (~1-2 ms) with a 3-seed GNN ensemble.
+  3. Only overrides stock torch.compile if the best candidate's predicted speedup
+     clears `safety_margin` (and optional seed-agreement threshold).
+
+Usage:
+    reranker = GNNPartitionReranker.from_checkpoint_dir("results/cost-model/checkpoints")
+    with reranker.installed():
+        compiled = torch.compile(model)
+"""
+
 from __future__ import annotations
 
 from contextlib import contextmanager
@@ -23,7 +38,7 @@ from src.train_cost_model import AdditiveKernelNet
 
 
 def _is_fusable_kernel_node(node) -> bool:
-    # Skip cuBLAS/cuDNN extern ops and no-ops — our cost model only scores Triton kernels
+    """Return True for Inductor Triton-fusable nodes, skipping cuBLAS/cuDNN externs and no-ops."""
     cls = type(node).__name__
     if "Extern" in cls or "Nop" in cls or "Foreach" in cls:
         return False
@@ -35,8 +50,13 @@ def _is_fusable_kernel_node(node) -> bool:
 
 
 class GNNEnsembleScorer:
-    # Loads a 3-seed ensemble of trained GNN checkpoints and scores candidate partitions in one batched pass
+    """
+    Loads a multi-seed ensemble of trained AdditiveKernelNet checkpoints on CPU
+    and predicts total Triton runtime for a batch of candidate partitions.
+    """
+
     def __init__(self, checkpoint_paths: list[Path]) -> None:
+        """Load model weights and per-seed train normalization stats from checkpoint files."""
         if not checkpoint_paths:
             raise ValueError("Need at least one checkpoint path")
         self.checkpoint_paths = [Path(p) for p in checkpoint_paths]
@@ -55,6 +75,7 @@ class GNNEnsembleScorer:
 
     @classmethod
     def from_checkpoint_dir(cls, ckpt_dir: str | Path, model_name: str = "roofline_gine_listmle", seeds=(42, 43, 44)):
+        """Convenience loader that picks up `<model_name>_seed<S>.pt` from a directory."""
         d = Path(ckpt_dir)
         paths = [d / f"{model_name}_seed{s}.pt" for s in seeds if (d / f"{model_name}_seed{s}.pt").exists()]
         if not paths:
@@ -62,7 +83,14 @@ class GNNEnsembleScorer:
         return cls(paths)
 
     def score_partitions(self, candidate_groups, pre_by_name, buf_elem_bytes):
-        # Deduplicate identical kernels across all candidates so we only run GNN inference once per unique kernel
+        """
+        Featurize and score a list of candidate partitions in one batched pass.
+
+        Identical fused kernels shared across candidates are deduplicated by their
+        pre-fusion graph signature so each unique kernel only runs through the GNN
+        once. Seed predictions are combined via geometric mean to match log-space
+        training. Returns (ensemble_ms, per_seed_matrix, timing_stats).
+        """
         t0 = time.perf_counter()
         unique_sigs, sig_to_idx, sig_to_graph = [], {}, {}
         cfg_idx_list, kern_idx_list = [], []
@@ -83,6 +111,7 @@ class GNNEnsembleScorer:
             zeros = np.full(n_cfgs, 1e-6, dtype=np.float64)
             return zeros, np.tile(zeros, (len(self.models), 1)), {"featurize_ms": (time.perf_counter() - t0) * 1000.0, "infer_ms": 0.0, "num_unique_kernels": 0}
 
+        # Pack all unique kernel graphs into one flat batch for fast CPU inference
         raw_xs, raw_eas, srcs, dsts, n2k, k_phys = [], [], [], [], [], []
         off = 0
         for ki, sig in enumerate(unique_sigs):
@@ -118,13 +147,17 @@ class GNNEnsembleScorer:
                 seed_preds.append(model(batch).numpy().astype(np.float64))
         infer_ms = (time.perf_counter() - t1) * 1000.0
 
-        # Geometric mean across seeds matches our log-space training objective
         seed_mat = np.asarray(seed_preds, dtype=np.float64)
         ens_ms = np.exp(np.mean(np.log(np.clip(seed_mat, 1e-6, None)), axis=0))
         return ens_ms, seed_mat, {"featurize_ms": feat_ms, "infer_ms": infer_ms, "num_unique_kernels": n_kerns}
 
 
 class GNNPartitionReranker:
+    """
+    Compiler pass wrapper that plugs GNNEnsembleScorer into TorchInductor's
+    Scheduler.fuse_nodes() and logs timing/override telemetry in `self.history`.
+    """
+
     def __init__(self, scorer: GNNEnsembleScorer, num_candidates=24, safety_margin=0.005, require_seed_agreement=0.0, relaxed=True, seed=42, max_search_seconds=1.5):
         self.scorer, self.num_candidates = scorer, max(2, int(num_candidates))
         self.safety_margin, self.require_seed_agreement = float(safety_margin), float(require_seed_agreement)
@@ -137,10 +170,12 @@ class GNNPartitionReranker:
 
     @staticmethod
     def _snapshot(scheduler, nodes):
+        """Save scheduler node list, fused-node map, and unmet_dependencies so we can roll back between rollouts."""
         return list(nodes), dict(scheduler.name_to_fused_node), {n: copy.copy(n.unmet_dependencies) for n in nodes}
 
     @staticmethod
     def _restore(scheduler, snap):
+        """Restore scheduler state from a snapshot before trying the next candidate rollout."""
         orig_nodes, orig_map, orig_unmet = snap
         scheduler.name_to_fused_node.clear()
         scheduler.name_to_fused_node.update(orig_map)
@@ -152,6 +187,7 @@ class GNNPartitionReranker:
         return restored
 
     def _run_reranked_fuse(self, scheduler, nodes, original_fuse, fused_class):
+        """Generate candidate partitions, score them with the GNN, and replay the winner if it beats stock."""
         t_all = time.perf_counter()
         cur = list(nodes) if nodes is not None else list(scheduler.nodes)
         if not legal_candidates(scheduler, cur, relaxed=self.relaxed):
@@ -200,7 +236,7 @@ class GNNPartitionReranker:
                 cands.append({"policy": f"rollout_{attempt}", "trace": trace, "groups": groups_of(roll), "digest": dig})
         gen_ms = (time.perf_counter() - t_gen) * 1000.0
 
-        # Stock torch.compile is already optimal on ~89% of models, so only override if predicted gain clears safety_margin
+        # Stock torch.compile is already near-optimal on most models, so only override if predicted gain clears safety_margin
         ens_ms, seed_mat, info = self.scorer.score_partitions([c["groups"] for c in cands], pre_by_name, buf_bytes)
         stock_pred, best_idx = float(ens_ms[0]), int(np.argmin(ens_ms))
         best_pred = float(ens_ms[best_idx])
@@ -229,6 +265,7 @@ class GNNPartitionReranker:
 
     @contextmanager
     def installed(self):
+        """Patch Scheduler.fuse_nodes() (and relax Inductor fusion caps if enabled) for the duration of a compile."""
         from torch._inductor import config, scheduler as sched
         orig = sched.Scheduler.fuse_nodes
         prev_aggr, prev_max = config.aggressive_fusion, config.max_fusion_size

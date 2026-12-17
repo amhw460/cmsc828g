@@ -1,4 +1,13 @@
-# Loads each corpus model, casts to bf16/fp16, scales batch size, and captures a single FX graph.
+"""
+Workload loading, precision casting, batch scaling, and FX graph capture.
+
+Each benchmark in data/unified-corpus/ is a standalone Python file defining
+Model, get_inputs(), and optionally get_init_inputs(). This module loads a
+program, checks its sha256 against manifest.jsonl, moves it to CUDA in the
+requested dtype (fp32/bf16/fp16), scales batch size if needed, and captures a
+single fullgraph FX GraphModule after verifying determinism and no side effects.
+"""
+
 import hashlib
 import importlib.util
 import random
@@ -7,6 +16,7 @@ from pathlib import Path
 
 
 def move(value, device, float_dtype=None):
+    """Recursively move tensors in nested args/kwargs to device (and cast floats if requested)."""
     import torch
     if isinstance(value, torch.Tensor):
         return value.to(device=device, dtype=float_dtype) if (float_dtype is not None and value.is_floating_point()) else value.to(device)
@@ -21,6 +31,7 @@ def move(value, device, float_dtype=None):
 
 
 def resolve_precision(precision: str | None):
+    """Map precision string ('fp32', 'bf16', 'fp16') to a torch.dtype (None keeps fp32)."""
     import torch
     if not precision or precision == 'fp32':
         return None
@@ -32,7 +43,11 @@ def resolve_precision(precision: str | None):
 
 
 def scale_batch(value, scale):
-    # Scale dim 0 by slicing or repeating so dtype and value distributions stay identical across batch scales
+    """
+    Scale dim 0 of >=2D tensors by slicing (scale < 1) or repeating (scale > 1).
+    We slice/repeat instead of resampling random inputs so dtypes and value
+    distributions stay identical across 0.5x / 1x / 2x / 4x batch-scale variants.
+    """
     import torch
     if scale == 1.0:
         return value
@@ -58,6 +73,11 @@ def scale_batch(value, scale):
 
 
 def load_workload(row, corpus, seed):
+    """
+    Load one manifest entry from disk, verify its sha256, instantiate Model in
+    eval mode on CUDA, and return (model, args, kwargs) with precision and batch
+    scaling applied.
+    """
     import numpy as np
     import torch
     random.seed(seed); np.random.seed(seed); torch.manual_seed(seed)
@@ -97,6 +117,7 @@ def load_workload(row, corpus, seed):
 
 
 def describe(value, aliases=None, include_storage=True):
+    """Serialize tensor metadata (shape, stride, dtype, storage aliasing) into JSON for reproducibility hashing."""
     import torch
     aliases = {} if aliases is None else aliases
     if isinstance(value, torch.Tensor):
@@ -117,28 +138,39 @@ def describe(value, aliases=None, include_storage=True):
 
 
 def cpu_snapshot(value):
+    """Clone all tensors in a nested structure onto CPU so reference outputs don't hog GPU VRAM."""
     import torch
     from torch.utils._pytree import tree_map
     return tree_map(lambda x: x.detach().cpu().clone() if isinstance(x, torch.Tensor) else x, value)
 
 
 def clone_tensors(value):
+    """Deep-clone tensors in place on their current device to isolate each run from input mutation."""
     import torch
     from torch.utils._pytree import tree_map
     return tree_map(lambda x: x.clone() if isinstance(x, torch.Tensor) else x, value)
 
 
 def assert_close(actual, expected, rtol, atol):
+    """Check compiled output against the eager CPU reference snapshot."""
     import torch
     torch.testing.assert_close(cpu_snapshot(actual), expected, rtol=rtol, atol=atol, equal_nan=True, check_device=False)
 
 
 def capture_workload(model, args, kwargs, rtol, atol):
-    # Verify the model is deterministic and doesn't mutate inputs/weights before capturing a fullgraph FX trace
+    """
+    Validate a model in eager mode and capture a single fullgraph FX GraphModule.
+
+    Runs the model twice on cloned inputs to make sure it's deterministic and
+    doesn't mutate inputs, parameters, or buffers (otherwise repeated timings
+    would drift). Then captures the flattened FX graph via torch.compile(..., fullgraph=True)
+    and returns (gm, flat_inputs, graph_reference).
+    """
     import torch, torch._dynamo
     torch._dynamo.config.suppress_errors = False
     torch._dynamo.reset()
 
+    # Two eager passes check both determinism and zero in-place mutation of inputs/state
     model_state = dict(model.named_parameters()) | dict(model.named_buffers())
     before_inputs, before_state = cpu_snapshot((args, kwargs)), cpu_snapshot(model_state)
     args1, kwargs1 = clone_tensors((args, kwargs))
@@ -154,6 +186,7 @@ def capture_workload(model, args, kwargs, rtol, atol):
     captured = {}
 
     def backend(gm, example_inputs):
+        # Refuse graph breaks — we need one clean FX graph per dataset instance
         if 'gm' in captured:
             raise RuntimeError('Multiple captured graphs are not supported for one dataset instance')
         captured['gm'] = gm

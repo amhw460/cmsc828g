@@ -1,6 +1,18 @@
 #!/usr/bin/env python3
-# Sharded, resumable fusion-partition dataset collector for TorchInductor on CUDA.
-# Runs each model in an isolated subprocess with hard/stall timeouts so OOMs or hangs don't kill a shard.
+"""
+Sharded, crash-resumable fusion-partition dataset collector for TorchInductor.
+
+Launched across multiple A100 GPUs by run_lambda.sh. For each assigned program:
+  1. Spawns an isolated worker subprocess with both a hard timeout and a stall
+     timeout (watching file mtimes) so a Triton hang or CUDA OOM never kills the shard.
+  2. Samples fusion partitions in order: attempt 0 = stock Inductor baseline,
+     attempt 1 = unfused, attempt 2+ = random legal merges under relaxed heuristics.
+  3. Verifies numerical correctness vs. eager CPU reference, benchmarks whole-graph
+     latency with CUDA Graph replay, and records per-kernel CUPTI timings + pre-fusion IR.
+  4. Uses a round-robin min-heap over programs so every model gets fair GPU time
+     before any single slow model eats the shard budget.
+"""
+
 from __future__ import annotations
 
 import argparse, collections, copy, csv, gc, gzip, hashlib, heapq, importlib.metadata, inspect, json, math, os, random, signal, subprocess, sys, time, traceback
@@ -13,6 +25,7 @@ _STOP = False
 
 
 def atomic_json(path, value):
+    """Write JSON atomically via temp file + rename so crashes never corrupt state files."""
     path = Path(path); path.parent.mkdir(parents=True, exist_ok=True)
     temp = path.with_name(path.name + '.tmp')
     temp.write_text(json.dumps(value, indent=2, allow_nan=False) + '\n')
@@ -20,11 +33,13 @@ def atomic_json(path, value):
 
 
 def append_json(path, value):
+    """Append one JSONL record and fsync immediately."""
     with Path(path).open('a') as stream:
         stream.write(json.dumps(value, allow_nan=False) + '\n'); stream.flush(); os.fsync(stream.fileno())
 
 
 def records(path, repair=False):
+    """Read a JSONL file; if repair=True, safely truncate a half-written trailing line after a hard kill."""
     path = Path(path)
     if not path.exists():
         return []
@@ -49,10 +64,12 @@ def records(path, repair=False):
 
 
 def read_json(path, default=None):
+    """Read a JSON file if it exists, otherwise return `default`."""
     return json.loads(Path(path).read_text()) if Path(path).exists() else default
 
 
 def zipped_json(path, value):
+    """Atomically write gzip-compressed JSON (used for pre-fusion IR dumps and FX node logs)."""
     temp = Path(str(path) + '.tmp')
     with gzip.open(temp, 'wt') as stream:
         json.dump(value, stream, sort_keys=True, allow_nan=False)
@@ -60,12 +77,13 @@ def zipped_json(path, value):
 
 
 def code_hash():
+    """Hash all *fusion*.py files in src/ so resuming refuses to mix incompatible collector code."""
     root = Path(__file__).parent
     return digest({p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(root.glob('*fusion*.py'))})
 
 
 def environment():
-    # Record GPU, driver, PyTorch/Triton versions, and Inductor config so resumed runs never mix environments
+    """Capture GPU, CUDA/cuDNN driver, PyTorch/Triton versions, and Inductor config for reproducibility."""
     import numpy, torch, triton
     from torch._inductor import config, scheduler
     if not torch.cuda.is_available():
@@ -93,20 +111,28 @@ def environment():
 
 
 def environment_key(env):
+    """Hash the hardware/software environment (ignoring hostname and GPU slot) to catch mismatched resumes."""
     return digest({k: v for k, v in env.items() if k not in {'os', 'cuda_visible_devices'}} | {'os_release': env['os'][2], 'machine': env['os'][4]})
 
 
 def seed_for(seed, program_id, attempt):
+    """Deterministic per-(program, attempt) RNG seed so resumed shards reproduce exact rollouts."""
     return int(digest([seed, program_id, attempt])[:16], 16)
 
 
 def save_program_state(out, state, rows):
+    """Update state.json with unique/valid config counts and status histogram."""
     latest = {r['configuration_id']: r for r in rows if r.get('configuration_id')}
     state.update(unique_configs=len(latest), valid_configs=sum(r.get('status') == 'passed' for r in latest.values()), status_counts=dict(collections.Counter(r.get('status') for r in latest.values())), updated_unix=time.time())
     atomic_json(out / 'state.json', state)
 
 
 def run_worker(args):
+    """
+    Subprocess worker for one program visit: captures the FX graph once, then
+    loops over fusion attempts until `max_configs`, `program_seconds`, OOM, or
+    `duplicate_patience` is reached. Writes every trial to trials.jsonl + IR gzip.
+    """
     import torch, torch._dynamo
     from torch._inductor import config, metrics
     from torch._inductor.compile_fx import compile_fx
@@ -130,6 +156,7 @@ def run_worker(args):
     torch.backends.cudnn.benchmark = False
 
     try:
+        # Relax numerical tolerances for bf16/fp16 where fusion reorders low-precision reductions
         prec = row.get('precision', 'fp32')
         eff_rtol = max(settings['rtol'], 5e-2) if prec == 'bf16' else (max(settings['rtol'], 2e-2) if prec == 'fp16' else settings['rtol'])
         eff_atol = max(settings['atol'], 1e-1) if prec == 'bf16' else (max(settings['atol'], 2e-2) if prec == 'fp16' else settings['atol'])
@@ -240,11 +267,13 @@ def run_worker(args):
 
 
 def stop_handler(signum, frame):
+    """Graceful SIGINT/SIGTERM handler so the shard finishes its current state write before exiting."""
     global _STOP
     _STOP = True
 
 
 def _latest_progress_mtime(watch_dir):
+    """Return the most recent mtime among active.json, state.json, and trials.jsonl to detect hung workers."""
     if watch_dir is None:
         return 0.0
     latest = 0.0
@@ -257,6 +286,7 @@ def _latest_progress_mtime(watch_dir):
 
 
 def _clear_compiler_caches():
+    """Wipe per-shard Inductor/Triton cache dirs between programs so /tmp doesn't fill up over a 10h run."""
     import shutil
     for var in ('TORCHINDUCTOR_CACHE_DIR', 'TRITON_CACHE_DIR'):
         val = os.environ.get(var)
@@ -269,6 +299,7 @@ def _clear_compiler_caches():
 
 
 def launch(command, log, timeout, stall_timeout=None, watch_dir=None):
+    """Run a subprocess in its own process group with hard wall timeout and optional progress-based stall timeout."""
     started = last_progress = time.monotonic()
     last_mtime = _latest_progress_mtime(watch_dir)
     with Path(log).open('a') as stream:
@@ -292,6 +323,7 @@ def launch(command, log, timeout, stall_timeout=None, watch_dir=None):
 
 
 def select_rows(corpus, splits):
+    """Load manifest.jsonl + split JSONLs and verify 1-to-1 coverage and manifest sha256 match."""
     rows = records(corpus / 'manifest.jsonl')
     ids = [r['id'] for r in rows]
     if len(set(ids)) != len(ids):
@@ -310,6 +342,7 @@ def select_rows(corpus, splits):
 
 
 def summary(out, states, total, visits, started):
+    """Write shard-level summary.json with visited/terminal counts and stop-reason breakdown."""
     value = {
         'schema': SCHEMA, 'selected_programs': total, 'visited_programs': len(states),
         'terminal_programs': sum(bool(s.get('terminal')) for s in states.values()),
@@ -323,6 +356,7 @@ def summary(out, states, total, visits, started):
 
 
 def run(args):
+    """Shard coordinator: locks output dir, probes GPU env, and round-robins workers until budget/completion."""
     import fcntl
     out = args.output.resolve(); out.mkdir(parents=True, exist_ok=True)
     lock = (out / '.writer.lock').open('a'); fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -416,6 +450,7 @@ def run(args):
 
 
 def export_csv(out):
+    """Flatten all passing trials in a shard into samples.csv with speedup vs. stock baseline."""
     out = Path(out)
     run_key = digest(read_json(out / 'config.json'))
     baseline, baseline_triton = {}, {}
@@ -452,6 +487,7 @@ def export_csv(out):
 
 
 def main():
+    """CLI entry point supporting coordinator mode, --worker subprocess mode, --probe, and --export-only."""
     root = Path(__file__).resolve().parents[1]
     p = argparse.ArgumentParser()
     p.add_argument('--corpus', type=Path, default=root / 'data/unified-corpus')
