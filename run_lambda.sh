@@ -71,14 +71,13 @@ cmd_setup() {
     --index-url https://download.pytorch.org/whl/cu126
   "${PY}" -m pip install numpy einops timm transformers
 
-  echo "=== [4/4] Verifying CUDA, versions, and unit tests ==="
+  echo "=== [4/4] Verifying CUDA and package versions ==="
   "${PY}" -c "
 import torch, triton, timm, transformers, torchvision, torchaudio
 assert torch.cuda.is_available(), 'CUDA unavailable!'
 print('torch:', torch.__version__, '| triton:', triton.__version__, '| gpus:', torch.cuda.device_count(), '| gpu0:', torch.cuda.get_device_name(0))
 print('timm:', timm.__version__, '| transformers:', transformers.__version__)
 "
-  "${PY}" -m unittest discover -s "${ROOT_DIR}/tests" -p "test_*.py" -v
   echo "=== Setup complete! Next: ./run_lambda.sh test 12 ==="
 }
 

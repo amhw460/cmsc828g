@@ -1,4 +1,4 @@
-"""Load workload Model/get_inputs with optional bf16/fp16 casting and batch scaling; capture FX graph."""
+# Loads each corpus model, casts to bf16/fp16, scales batch size, and captures a single FX graph.
 import hashlib
 import importlib.util
 import random
@@ -9,14 +9,12 @@ from pathlib import Path
 def move(value, device, float_dtype=None):
     import torch
     if isinstance(value, torch.Tensor):
-        if float_dtype is not None and value.is_floating_point():
-            return value.to(device=device, dtype=float_dtype)
-        return value.to(device)
+        return value.to(device=device, dtype=float_dtype) if (float_dtype is not None and value.is_floating_point()) else value.to(device)
     if isinstance(value, dict):
         return {k: move(v, device, float_dtype=float_dtype) for k, v in value.items()}
     if isinstance(value, tuple):
-        values = [move(v, device, float_dtype=float_dtype) for v in value]
-        return type(value)(*values) if hasattr(value, '_fields') else tuple(values)
+        vals = [move(v, device, float_dtype=float_dtype) for v in value]
+        return type(value)(*vals) if hasattr(value, '_fields') else tuple(vals)
     if isinstance(value, list):
         return [move(v, device, float_dtype=float_dtype) for v in value]
     return value
@@ -34,7 +32,7 @@ def resolve_precision(precision: str | None):
 
 
 def scale_batch(value, scale):
-    """Scale dim-0 batch size by slicing/repeating to preserve dtype and value distributions."""
+    # Scale dim 0 by slicing or repeating so dtype and value distributions stay identical across batch scales
     import torch
     if scale == 1.0:
         return value
@@ -62,14 +60,13 @@ def scale_batch(value, scale):
 def load_workload(row, corpus, seed):
     import numpy as np
     import torch
-    random.seed(seed)
-    np.random.seed(seed)
-    torch.manual_seed(seed)
+    random.seed(seed); np.random.seed(seed); torch.manual_seed(seed)
     source = (Path(corpus) / row['program_file']).resolve()
     if not source.is_relative_to(Path(corpus).resolve()):
         raise ValueError('Source path escapes corpus')
     if hashlib.sha256(source.read_bytes()).hexdigest() != row['file_sha256']:
         raise ValueError('Source checksum mismatch')
+
     spec = importlib.util.spec_from_file_location('fusion_' + row['id'], source)
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
@@ -96,9 +93,7 @@ def load_workload(row, corpus, seed):
         args, kwargs = [raw_inputs], {}
 
     scale = float(row.get('batch_scale', 1.0))
-    args = scale_batch(args, scale)
-    kwargs = scale_batch(kwargs, scale)
-    return model, move(args, 'cuda', float_dtype=float_dtype), move(kwargs, 'cuda', float_dtype=float_dtype)
+    return model, move(scale_batch(args, scale), 'cuda', float_dtype=float_dtype), move(scale_batch(kwargs, scale), 'cuda', float_dtype=float_dtype)
 
 
 def describe(value, aliases=None, include_storage=True):
@@ -109,14 +104,10 @@ def describe(value, aliases=None, include_storage=True):
         if include_storage:
             aliases.setdefault(storage, len(aliases))
         return {
-            'type': 'tensor',
-            'shape': [x if isinstance(x, int) else str(x) for x in value.shape],
+            'type': 'tensor', 'shape': [x if isinstance(x, int) else str(x) for x in value.shape],
             'stride': [x if isinstance(x, int) else str(x) for x in value.stride()],
-            'dtype': str(value.dtype),
-            'device': str(value.device),
-            'storage_offset': value.storage_offset(),
-            'storage_alias': aliases.get(storage),
-            'requires_grad': value.requires_grad,
+            'dtype': str(value.dtype), 'device': str(value.device),
+            'storage_offset': value.storage_offset(), 'storage_alias': aliases.get(storage), 'requires_grad': value.requires_grad,
         }
     if isinstance(value, (tuple, list)):
         return {'type': type(value).__name__, 'items': [describe(v, aliases, include_storage) for v in value]}
@@ -139,35 +130,33 @@ def clone_tensors(value):
 
 def assert_close(actual, expected, rtol, atol):
     import torch
-    torch.testing.assert_close(cpu_snapshot(actual), expected, rtol=rtol, atol=atol,
-                               equal_nan=True, check_device=False)
+    torch.testing.assert_close(cpu_snapshot(actual), expected, rtol=rtol, atol=atol, equal_nan=True, check_device=False)
 
 
 def capture_workload(model, args, kwargs, rtol, atol):
-    import torch
-    import torch._dynamo
+    # Verify the model is deterministic and doesn't mutate inputs/weights before capturing a fullgraph FX trace
+    import torch, torch._dynamo
     torch._dynamo.config.suppress_errors = False
     torch._dynamo.reset()
+
     model_state = dict(model.named_parameters()) | dict(model.named_buffers())
-    before_inputs = cpu_snapshot((args, kwargs))
-    before_state = cpu_snapshot(model_state)
+    before_inputs, before_state = cpu_snapshot((args, kwargs)), cpu_snapshot(model_state)
     args1, kwargs1 = clone_tensors((args, kwargs))
     reference = cpu_snapshot(model(*args1, **kwargs1))
-    assert_close((args1, kwargs1), before_inputs, 0, 0)
-    assert_close(model_state, before_state, 0, 0)
+    assert_close((args1, kwargs1), before_inputs, 0, 0); assert_close(model_state, before_state, 0, 0)
+
     args2, kwargs2 = clone_tensors((args, kwargs))
     second = model(*args2, **kwargs2)
     assert_close(second, reference, rtol, atol)
-    assert_close((args2, kwargs2), before_inputs, 0, 0)
-    assert_close(model_state, before_state, 0, 0)
+    assert_close((args2, kwargs2), before_inputs, 0, 0); assert_close(model_state, before_state, 0, 0)
     del args1, kwargs1, args2, kwargs2, second, before_inputs, before_state
+
     captured = {}
 
     def backend(gm, example_inputs):
         if 'gm' in captured:
             raise RuntimeError('Multiple captured graphs are not supported for one dataset instance')
         captured['gm'] = gm
-
         def execute(*flat_inputs):
             captured['inputs'] = clone_tensors(list(flat_inputs))
             return gm(*flat_inputs)
@@ -179,9 +168,9 @@ def capture_workload(model, args, kwargs, rtol, atol):
     assert_close(output, reference, rtol, atol)
     if 'gm' not in captured or 'inputs' not in captured:
         raise RuntimeError('No compiler computation was captured')
+
     gm, flat_inputs = captured['gm'], captured['inputs']
-    before_flat = cpu_snapshot(flat_inputs)
-    test_flat = clone_tensors(flat_inputs)
+    before_flat, test_flat = cpu_snapshot(flat_inputs), clone_tensors(flat_inputs)
     graph_reference = cpu_snapshot(gm(*test_flat))
     assert_close(test_flat, before_flat, 0, 0)
     del output, reference, compiled, cap_args, cap_kwargs, before_flat, test_flat

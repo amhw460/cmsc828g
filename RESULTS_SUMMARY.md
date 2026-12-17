@@ -5,9 +5,9 @@ Clean summary of all important experiments on **PyTorch 2.9.1 + Triton 3.5.1 (`b
 
 ## Main Takeaway
 
-Our edge-aware per-kernel GNN accurately predicts Triton kernel latency (**`8.2%` absolute MAPE**, **`4.7%` within-model relative error**) and outranks both a 3-parameter Roofline baseline and an edgeless DeepSets baseline (**`0.733` Kendall's Tau**) on completely unseen architecture families. However, because PyTorch 2.9.1's built-in fusion heuristics are already near-optimal on most models (`1.017x` whole-model oracle across 307 workloads) and Triton accounts for only ~30% of end-to-end runtime alongside cuBLAS/cuDNN:
-- **Single-compile (Top-1) blind replacement loses to `torch.compile`** (`0` whole-model wins >2% across all 307 unseen workloads, `0.988x–0.997x` whole-model).
-- **Top-3 + Stock autotuning beats `torch.compile`** with `0` regressions (`1.0092x` whole-model geomean across 307 unseen models, capturing `20/34` real whole-model wins up to **`1.273x`** on vision, audio, and transformer backbones), making it practical only in **compile-once, serve-forever** settings (24/7 inference serving or multi-day training) where spending ~1 minute of extra compile time pays off.
+Our edge-aware per-kernel GNN (`roofline_gine_listmle`) accurately predicts Triton kernel latency (**`8.2%` absolute MAPE**, **`4.7%` within-model relative error** on the 80/10/10 split) and achieves **`0.784` Kendall's Tau** in 5-fold family cross-validation across all 307 unseen workloads. However, because PyTorch 2.9.1's built-in fusion heuristics are already near-optimal on most models (`1.0169x` whole-model oracle across 307 workloads) and Triton accounts for only ~30% of end-to-end runtime alongside cuBLAS/cuDNN:
+- **Single-compile (Top-1) blind replacement loses to `torch.compile` end-to-end** (`1.0012x` Triton / `0.9959x` whole-model for `roofline_gine_listmle`; `0.9907x` Triton / `0.9877x` whole-model for `gineconv_listmle`).
+- **Top-3 + Stock autotuning beats `torch.compile`** with `0` regressions: **`1.0126x` (`+1.3%`) whole-model geomean** and **`1.0186x` (`+1.9%`) Triton geomean** for `roofline_gine_listmle` (capturing **`27/34`** real whole-model wins up to **`1.273x`**; `1.0092x` / `20/34` for plain `gineconv_listmle`), making it practical in **compile-once, serve-forever** settings (24/7 inference serving or multi-day training) where extra compile time is amortized.
 
 ## 1. Dataset Size & Headroom Over Stock `torch.compile`
 
@@ -85,10 +85,12 @@ Our edge-aware per-kernel GNN accurately predicts Triton kernel latency (**`8.2%
 
 | Mode | Overrides (of 307) | Whole Wins (>2%) | Whole Regr (>2%) | Whole-Model Geomean | Triton Geomean |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| Top-1 blind (1 compile) | 31 | 0 | 20 | 0.9877x | 0.9907x |
-| Top-1 + `0.5%` gate (1 compile) | 13 | 0 | 7 | 0.9953x | 0.9947x |
-| Top-1 + `5.0%` gate (1 compile) | 7 | 0 | 4 | 0.9969x | 0.9950x |
-| **Top-3 + Stock** (3–4 compiles) | n/a | **20** | **0** | **1.0092x** | n/a |
+| `gineconv_listmle` Top-1 blind (1 compile) | 31 | 0 | 20 | 0.9877x | 0.9907x |
+| `gineconv_listmle` Top-1 + `0.5%` gate | 13 | 0 | 7 | 0.9953x | 0.9947x |
+| `gineconv_listmle` Top-1 + `5.0%` gate | 7 | 0 | 4 | 0.9969x | 0.9950x |
+| `gineconv_listmle` Top-3 + Stock (3–4 compiles) | n/a | 20 | 0 | 1.0092x | n/a |
+| `roofline_gine_listmle` Top-1 blind (1 compile) | n/a | 4 | 12 | 0.9959x | 1.0012x |
+| **`roofline_gine_listmle` Top-3 + Stock** (3–4 compiles) | n/a | **27** | **0** | **1.0126x** | **1.0186x** |
 
 - **Sum of total program runtimes across all 307 workloads:** Stock `1,052.02 ms` → Top-3 + Stock **`1,047.70 ms`** (`1.0041x`) | Oracle `1,044.66 ms` (`1.0070x`).
 

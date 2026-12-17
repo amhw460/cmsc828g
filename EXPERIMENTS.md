@@ -196,16 +196,30 @@ Living log of all cost-model training configurations, ablations, and test result
 - **Tag / Artifact:** `results/cost-model/pt29_bf16_gine_whole_rank_no_kbl2_1bs_fixed_summary.json`, `src/gnn_compiler_pass.py`
 - **Config:** `--suite gine --drop-overlaps --exclude-sources kb_l2 --batch-sampling one_fixed --rank-target latency_ms` (Overlaps EXCLUDED, `kb_l2` EXCLUDED, `kb_l3` INCLUDED, CUPTI ON).
 - **Standard Split (`n=36` test, 3-seed ensemble):** `gineconv_listmle` gets `11.0%` MAPE (`0.141` logRMSE), `0.730` Tau, `0.991x` Triton, `0.962x` whole-model (`2/36` regr).
-- **5-Fold Family Cross-Validation (All `307` full-model workloads, `73` families, 100% unseen families per fold, `latency_ms` ranking):**
+- **5-Fold Family Cross-Validation (All `307` full-model workloads, `68` multi-config families / `73` total, 100% unseen families per fold, `latency_ms` ranking):**
   - Oracle ceilings: **`1.0169x` Whole-Model** (`34/307` beat stock >2%, up to `1.273x` on `gernet_s`), **`1.0210x` Triton**.
-  - Single-compile Top-1 (`0.0%` margin): `31` overrides, **`0` whole-model wins >2%**, `20` regressions >2%, `0.9877x` Whole / `0.9907x` Triton.
-  - Safety-gated single-compile (`0.5%` / `2.0%` / `5.0%` margin): `13 / 8 / 7` overrides, **`0` whole-model wins >2%**, `7 / 5 / 4` regressions >2%, `0.9953x / 0.9966x / 0.9969x` Whole.
-  - Top-3 (+stock, 3 GPU compiles): **`1.0092x` Whole-Model** (recovers >50% of whole-model oracle, at `~5.1x` compile time).
+  - `gineconv_listmle` (no roofline prior):
+    - Single-compile Top-1 (`0.0%` margin): `31` overrides, **`0` whole-model wins >2%**, `20` regressions >2%, `0.9877x` Whole / `0.9907x` Triton.
+    - Safety-gated single-compile (`0.5%` / `2.0%` / `5.0%` margin): `13 / 8 / 7` overrides, **`0` whole-model wins >2%**, `7 / 5 / 4` regressions >2%, `0.9953x / 0.9966x / 0.9969x` Whole.
+    - Top-3 (+stock, 3 GPU compiles): **`1.0092x` Whole-Model** (`20/34` wins >2%, `0` regressions).
+  - **`roofline_gine_listmle` (final model — `results/cost-model/pt29_bf16_rf_gine_whole_rank_5fold_summary.json`):**
+    - Out-of-fold accuracy & ranking: **`11.61%` MAPE**, **`0.784` Kendall's Tau** (`0.790` family-macro Tau).
+    - Single-compile Top-1 (blind): **`1.0012x` Triton** (`+0.1%`), **`0.9959x` Whole-Model** (`-0.4%`, `4` wins >2%, `12` regressions >2%).
+    - **Top-3 + Stock (3–4 compiles):** **`1.0126x` Whole-Model geomean** (`+1.3%`, arithmetic mean `1.0136x`, **`27/34` whole-model wins >2%**, `0` regressions, recovering ~75% of the `1.0169x` oracle ceiling) and **`1.0186x` Triton geomean** (`+1.9%`, recovering ~89% of the `1.0210x` Triton oracle ceiling).
+    - Reproducible command:
+      ```bash
+      python3 src/train_cost_model.py \
+        --dataset data/unified-pt29-bf16-graphs/dataset.json.gz \
+        --suite roofline_gine --only-model roofline_gine_listmle \
+        --cv-folds 5 --fold-map results/cost-model/checkpoints_5fold/fold_map.json \
+        --drop-overlaps --exclude-sources kb_l2 --rank-target latency_ms \
+        --out results/cost-model --tag pt29_bf16_rf_gine_whole_rank --save-checkpoints
+      ```
 - **Live `torch.compile` Integration (`src/gnn_compiler_pass.py`):**
-  - Verified CPU-only partition search + 3-seed `gineconv_listmle` scoring (`~2 ms`) inside `Scheduler.fuse_nodes()` on 3 local PyTorch models (`ConvNormBlock`, `TransformerBlock`, `MultiBranchMLP`): exact numerical parity (`torch.allclose == True`), `~0.2–0.7 s` CPU search + `~2 ms` GNN scoring (`~1.05x` A100 compile time).
-  - Definitive systems conclusion: learned pre-fusion GNNs accurately predict Triton latency (`8.2%` MAPE) and rank configs (`0.733` Tau) well enough for Top-3 filtering, but cannot reliably beat PyTorch 2.9.1 `torch.compile` end-to-end under a 1-compile budget.
+  - Verified CPU-only partition search + 3-seed GNN scoring (`~2 ms`) inside `Scheduler.fuse_nodes()` on 3 local PyTorch models (`ConvNormBlock`, `TransformerBlock`, `MultiBranchMLP`): exact numerical parity (`torch.allclose == True`), `~0.2–0.7 s` CPU search + `~2 ms` GNN scoring (`~1.05x` A100 compile time).
+  - Definitive systems conclusion: learned pre-fusion GNNs accurately predict Triton latency (`8.2%` MAPE on the 80/10/10 split) and rank configs (`0.784` Tau in 5-fold CV) well enough for Top-3 filtering (`+1.3%` whole-model / `+1.9%` Triton with `0` regressions), but cannot reliably beat PyTorch 2.9.1 `torch.compile` end-to-end under a 1-compile budget.
 
 ---
 
-## Planned Next Ablations (Backlog)
-- Filter/weight `< 5 µs` kernels in the per-kernel CUPTI loss under `no kb_l2`, `one_fixed` (optional).
+## Note on Earlier Ablation Flags
+- Exp 3 (`--batch-sampling one_per_epoch`) was retired after Exp 4 showed `one_fixed` consistently outperforms per-epoch resampling; `src/train_cost_model.py` keeps `one_fixed` and `all`.

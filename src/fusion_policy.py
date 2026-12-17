@@ -1,4 +1,5 @@
-"""TorchInductor scheduler fusion search hooks for modern PyTorch (2.5–2.9+); no torch import at module load."""
+# Hooks into TorchInductor's Scheduler.fuse_nodes() and TritonScheduling.define_kernel()
+# so we can sample legal fusion partitions and record pre-fusion IR before codegen runs.
 from contextlib import contextmanager
 import hashlib
 import inspect
@@ -27,38 +28,28 @@ def partition(nodes):
 
 
 def _get_possible_fusions(scheduler, nodes):
-    """Call scheduler.get_possible_fusions compatible with both modern (nodes arg) and mock schedulers."""
     sig = inspect.signature(scheduler.get_possible_fusions)
-    if len(sig.parameters) >= 1:
-        return scheduler.get_possible_fusions(nodes)
-    return scheduler.get_possible_fusions()
+    return scheduler.get_possible_fusions(nodes) if len(sig.parameters) >= 1 else scheduler.get_possible_fusions()
 
 
 def legal_candidates(scheduler, nodes=None, relaxed=False):
     if nodes is None:
         nodes = list(scheduler.nodes)
     if not relaxed:
-        pairs = [
-            (a, b)
-            for a, b in _get_possible_fusions(scheduler, nodes)
-            if scheduler.can_fuse(a, b) and not scheduler.will_fusion_create_cycle(a, b)
-        ]
+        pairs = [(a, b) for a, b in _get_possible_fusions(scheduler, nodes) if scheduler.can_fuse(a, b) and not scheduler.will_fusion_create_cycle(a, b)]
         return sorted(pairs, key=lambda p: (members(p[0]), members(p[1])))
 
-    # Relaxed mode: union get_possible_fusions() with direct pairwise can_fuse checks
-    # so random search can discover merges that Inductor's score heuristic normally skips.
+    # Relaxed mode checks nearby pairs directly with can_fuse() so random search can find
+    # legal merges that Inductor's default score heuristic normally skips
     nodes_list = list(nodes)
     window = len(nodes_list) if len(nodes_list) <= 64 else 32
-    seen_keys = set()
-    pairs = []
+    seen_keys, pairs = set(), []
 
     def consider(a, b):
         if a is b:
             return
         k = (members(a), members(b))
-        if k in seen_keys:
-            return
-        if scheduler.can_fuse(a, b) and not scheduler.will_fusion_create_cycle(a, b):
+        if k not in seen_keys and scheduler.can_fuse(a, b) and not scheduler.will_fusion_create_cycle(a, b):
             seen_keys.add(k)
             pairs.append((a, b))
 
@@ -71,33 +62,29 @@ def legal_candidates(scheduler, nodes=None, relaxed=False):
 
 
 def apply_merge(scheduler, nodes, pair, fused_class=None):
-    """Apply a single legal fusion merge matching PyTorch 2.9 Scheduler.fuse_nodes_once bookkeeping."""
+    # Applies one legal fusion merge and keeps Inductor's scheduler bookkeeping in sync
     left, right = pair
     if not scheduler.can_fuse(left, right) or scheduler.will_fusion_create_cycle(left, right):
         raise RuntimeError('Fusion candidate became invalid')
     if hasattr(scheduler, 'get_backend'):
-        device = left.get_device()
-        merged = scheduler.get_backend(device).fuse(left, right)
+        merged = scheduler.get_backend(left.get_device()).fuse(left, right)
     elif fused_class is not None:
         merged = fused_class.fuse(left, right)
     else:
         raise RuntimeError('Cannot fuse nodes: scheduler has no get_backend and no fused_class provided')
 
-    remaining = [n for n in nodes if n is not left and n is not right]
-    remaining.append(merged)
+    remaining = [n for n in nodes if n is not left and n is not right] + [merged]
     scheduler.name_to_fused_node.update({n.get_name(): merged for n in merged.get_nodes()})
 
     ordered = sorted(remaining, key=lambda n: n.min_order)
-    topo_sig = inspect.signature(scheduler.topological_sort_schedule)
-    if len(topo_sig.parameters) >= 1:
+    if len(inspect.signature(scheduler.topological_sort_schedule).parameters) >= 1:
         ordered = scheduler.topological_sort_schedule(ordered)
     else:
         scheduler.nodes = ordered
         scheduler.topological_sort_schedule()
         ordered = list(scheduler.nodes)
 
-    prune_sig = inspect.signature(scheduler.prune_redundant_deps)
-    if len(prune_sig.parameters) >= 1:
+    if len(inspect.signature(scheduler.prune_redundant_deps).parameters) >= 1:
         scheduler.prune_redundant_deps(ordered)
     else:
         scheduler.prune_redundant_deps()
@@ -113,25 +100,14 @@ def dep_record(dep):
         sz = [str(x) for x in dep.size]
     except (AttributeError, NotImplementedError):
         sz = []
-    return {
-        'kind': type(dep).__name__,
-        'buffer': str(dep.name),
-        'index': idx,
-        'size': sz,
-    }
+    return {'kind': type(dep).__name__, 'buffer': str(dep.name), 'index': idx, 'size': sz}
 
 
 def node_record(node):
+    # Serialize a pre-fusion SchedulerNode (reads, writes, shapes, dtypes, origins, loop_ir)
     rw = getattr(node, 'read_writes', None)
     reads = sorted([dep_record(d) for d in getattr(rw, 'reads', ())], key=str) if rw is not None else []
     writes = sorted([dep_record(d) for d in getattr(rw, 'writes', ())], key=str) if rw is not None else []
-    result = {
-        'members': list(members(node)),
-        'kind': type(node).__name__,
-        'device': str(node.get_device()),
-        'reads': reads,
-        'writes': writes,
-    }
     components = []
     for child in node.get_nodes():
         item = {'name': child.get_name(), 'kind': type(child).__name__}
@@ -139,18 +115,18 @@ def node_record(node):
         item['origins'] = sorted(str(getattr(n, 'name', n)) for n in getattr(raw, 'origins', ()) or ())
         for name in ('get_size', 'get_stride', 'get_dtype'):
             try:
-                value = getattr(raw, name)()
-                item[name[4:]] = [str(x) for x in value] if isinstance(value, (tuple, list)) else str(value)
+                val = getattr(raw, name)()
+                item[name[4:]] = [str(x) for x in val] if isinstance(val, (tuple, list)) else str(val)
             except (AttributeError, TypeError, NotImplementedError):
                 pass
         components.append(item)
-    result['components'] = components
-    result['loop_ir'] = node.debug_str()
-    return result
+    return {
+        'members': list(members(node)), 'kind': type(node).__name__, 'device': str(node.get_device()),
+        'reads': reads, 'writes': writes, 'components': components, 'loop_ir': node.debug_str(),
+    }
 
 
 def schedule_node_names(node_schedule):
-    """Extract ordered scheduler node names from a TritonScheduling.define_kernel node_schedule."""
     names = []
     for item in node_schedule or ():
         if hasattr(item, 'get_names'):
@@ -164,18 +140,10 @@ def schedule_node_names(node_schedule):
 
 class FusionCapture:
     def __init__(self, kind, seed, program_key, seen, on_partition=None, relax_heuristics=False):
-        self.kind = kind
-        self.seed = seed
-        self.program_key = program_key
-        self.seen = set(seen)
-        self.on_partition = on_partition
-        self.relax_heuristics = bool(relax_heuristics)
-        self.scheduler_calls = 0
-        self.record = None
-        self.duplicate = False
-        self.code = None
-        self.module = None
-        self.defined_kernels = []
+        self.kind, self.seed, self.program_key = kind, seed, program_key
+        self.seen, self.on_partition, self.relax_heuristics = set(seen), on_partition, bool(relax_heuristics)
+        self.scheduler_calls, self.record, self.duplicate = 0, None, False
+        self.code, self.module, self.defined_kernels = None, None, []
 
     def choose(self, scheduler, nodes, original_fuse, fused_class=None):
         self.scheduler_calls += 1
@@ -183,21 +151,17 @@ class FusionCapture:
             raise RuntimeError('Expected one forward scheduler graph; refusing ambiguous labels')
         current_nodes = list(nodes) if nodes is not None else list(scheduler.nodes)
         initial = partition(current_nodes)
-        # Serialize every pre-fusion child node BEFORE merging so internal reads/writes and
-        # per-child loop_ir are preserved (FusedSchedulerNode.debug_str only lists member names).
+
+        # Grab every pre-fusion child node BEFORE merging so internal reads/writes and loop_ir don't get lost
         pre_fusion_nodes = [node_record(n) for n in current_nodes]
         stock_choices = len(legal_candidates(scheduler, current_nodes, relaxed=False))
-        relaxed_choices = (
-            len(legal_candidates(scheduler, current_nodes, relaxed=True))
-            if self.relax_heuristics
-            else stock_choices
-        )
+        relaxed_choices = len(legal_candidates(scheduler, current_nodes, relaxed=True)) if self.relax_heuristics else stock_choices
         use_relaxed = self.relax_heuristics and self.kind != 'baseline'
         initial_choices = relaxed_choices if use_relaxed else stock_choices
+
         trace = []
         if self.kind == 'baseline':
-            orig_sig = inspect.signature(original_fuse)
-            if len(orig_sig.parameters) >= 2:
+            if len(inspect.signature(original_fuse).parameters) >= 2:
                 current_nodes = original_fuse(scheduler, current_nodes)
             else:
                 original_fuse(scheduler)
@@ -217,19 +181,11 @@ class FusionCapture:
         groups = partition(current_nodes)
         key = digest({'program_key': self.program_key, 'partition': groups})
         self.record = {
-            'configuration_id': key,
-            'partition': groups,
-            'pre_fusion_partition': initial,
-            'pre_fusion_nodes': pre_fusion_nodes,
-            'initial_candidate_count': initial_choices,
-            'stock_initial_candidate_count': stock_choices,
-            'relaxed_initial_candidate_count': relaxed_choices,
-            'scheduler_group_count': len(groups),
-            'merge_budget': merge_budget,
-            'merge_history': trace,
-            'policy': self.kind,
-            'search_seed': self.seed,
-            'relaxed_heuristics': self.relax_heuristics,
+            'configuration_id': key, 'partition': groups, 'pre_fusion_partition': initial,
+            'pre_fusion_nodes': pre_fusion_nodes, 'initial_candidate_count': initial_choices,
+            'stock_initial_candidate_count': stock_choices, 'relaxed_initial_candidate_count': relaxed_choices,
+            'scheduler_group_count': len(groups), 'merge_budget': merge_budget, 'merge_history': trace,
+            'policy': self.kind, 'search_seed': self.seed, 'relaxed_heuristics': self.relax_heuristics,
         }
         if key in self.seen:
             self.duplicate = True
@@ -241,6 +197,7 @@ class FusionCapture:
 
     @contextmanager
     def installed(self):
+        # Monkey-patch Inductor's scheduler + Triton kernel emitter for this compile call, then clean up
         from pathlib import Path
         from torch._inductor import scheduler as sched
         from torch._inductor.graph import GraphLowering
@@ -266,8 +223,7 @@ class FusionCapture:
         def define_kernel(instance, src_code, node_schedule, *args, **kwargs):
             kernel_name = original_define_kernel(instance, src_code, node_schedule, *args, **kwargs)
             capture.defined_kernels.append({
-                'call_ordinal': len(capture.defined_kernels),
-                'wrapper_name': str(kernel_name),
+                'call_ordinal': len(capture.defined_kernels), 'wrapper_name': str(kernel_name),
                 'source_sha256': hashlib.sha256(str(src_code).encode('utf-8')).hexdigest(),
                 'node_names': schedule_node_names(node_schedule),
             })
