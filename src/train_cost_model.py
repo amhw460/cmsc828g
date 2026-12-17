@@ -6,11 +6,13 @@ Instead of predicting whole-program latency directly from a monolithic graph, we
 model a fusion partition P as the sum of its individual Triton kernel runtimes:
     f(P) = sum_{k in P} g(k)
 
-Each kernel k is encoded from its pre-fusion SchedulerNode graph (55-dim nodes,
-4-dim edges) using DeepSets, GraphSAGE, GINEConv, or our best model:
-Roofline-GINE, which starts from a learned 3-parameter physical roofline prior
-(a * HBM_bytes + b * numel + c * launches) and predicts a bounded multiplicative
-residual via GINEConv.
+Each kernel k is encoded from its pre-fusion SchedulerNode graph — 55 node
+features (node kind, dtype, iteration space, HBM read/write bytes, shape, and
+25-op vocabulary) and 4 edge features (producer/consumer direction, log bytes
+kept in registers/SRAM, and broadcast/strided flag) — using DeepSets, GraphSAGE,
+GINEConv, or our best model: Roofline-GINE, which starts from a learned
+3-parameter physical roofline prior (a * HBM_bytes + b * numel + c * launches)
+and predicts a bounded multiplicative residual via GINEConv.
 
 Training combines three signals:
   1. Partition-level log-MSE on total Triton runtime (inverse family-weighted).

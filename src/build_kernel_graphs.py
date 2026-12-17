@@ -3,8 +3,15 @@
 Pre-fusion kernel graph builder (raw A100 shard logs -> dataset.json.gz).
 
 Reads collected fusion trials from results/lambda-unified-pt29-bf16-a100/ and
-turns every emitted Triton kernel into a 55-dim-node, 4-dim-edge directed graph
-representing the pre-fusion SchedulerNodes fused into that kernel.
+turns every emitted Triton kernel into a directed op graph over its pre-fusion
+SchedulerNodes:
+  - 55 node features: 4 node-kind one-hot + 6 dtype one-hot + 14 compute/memory
+    scalars (numel, y/r iteration space, read/write bytes & counts, rank,
+    contiguity, broadcast/strided flags) + 6 log-padded shape dims + 25 op-vocab
+    multi-hot flags.
+  - 4 edge features (for each intermediate buffer passed in registers/SRAM
+    instead of HBM): 2 direction flags (producer->consumer / reverse) +
+    log(buffer bytes saved) + 1 non-contiguous (broadcast/strided) flag.
 
 Key design rules:
   - Strictly leak-free: all features come from `pre_fusion_nodes` captured BEFORE
